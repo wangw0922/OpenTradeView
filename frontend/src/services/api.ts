@@ -4,8 +4,9 @@ import type {
   FundamentalsResponse, HeatmapPreset, HeatmapResponse, IndicatorConfig, IndicatorTemplateRecord,
   LayoutConfig, LayoutRecord, MarketEvent, PaperAccountSnapshot, PersistableDrawingTool,
   QuantBacktestResponse, QuantBot, QuantCredentialStatus, QuantDashboardSnapshot, QuantEnv,
-  QuantGlobalConfig, QuantGridRecommendation, QuantInstrumentMode, QuantInstrumentRule,
-  QuantLeverageMode, QuantStrategyType, Quote, ScreenerResponse, ScriptEngine, ScriptImportUrlResponse,
+  QuantExecutionMode, QuantGlobalConfig, QuantGridRecommendation, QuantHistorySyncStatus,
+  QuantInstrumentMode, QuantInstrumentRule, QuantLeverageMode, QuantStrategyType,
+  QuantWalkForwardResponse, Quote, ScreenerResponse, ScriptEngine, ScriptImportUrlResponse,
   ScriptRecord, SearchResult, SymbolNote, SymbolSummary, WatchlistFlagColor, WatchlistGroup, WatchlistItem,
 } from "../types/market";
 
@@ -201,10 +202,49 @@ export const api = {
     max_drawdown_pct: number;
     fee_rate?: number;
     slippage_bps?: number;
+    execution_mode?: QuantExecutionMode;
+    maker_fee_rate?: number;
+    include_funding?: boolean;
+    default_funding_rate_8h?: number;
+    regime_filter?: boolean;
+    use_local_only?: boolean;
     start_time?: number;
     end_time?: number;
     params?: Record<string, unknown>;
   }) => jsonReq<QuantBacktestResponse>("/api/quant/backtest", "POST", payload),
+  runQuantWalkForward: (payload: {
+    strategy_type: QuantStrategyType;
+    instrument_mode: QuantInstrumentMode;
+    symbols: string[];
+    interval: string;
+    budget_usdt: number;
+    leverage_mode: QuantLeverageMode;
+    max_leverage: number;
+    risk_per_trade_pct: number;
+    max_daily_loss_pct: number;
+    max_drawdown_pct: number;
+    execution_mode?: QuantExecutionMode;
+    include_funding?: boolean;
+    regime_filter?: boolean;
+    use_local_only?: boolean;
+    start_time?: number;
+    end_time?: number;
+    folds?: number;
+    train_ratio?: number;
+    params?: Record<string, unknown>;
+  }) => jsonReq<QuantWalkForwardResponse>("/api/quant/backtest/walk-forward", "POST", payload),
+  syncQuantHistory: (payload: {
+    symbols: string[];
+    interval: string;
+    start_time: number;
+    end_time?: number;
+    include_funding?: boolean;
+  }) => jsonReq<QuantHistorySyncStatus>("/api/quant/history/sync", "POST", payload),
+  getQuantHistoryStatus: (symbols: string[], interval: string) =>
+    request<QuantHistorySyncStatus>(
+      `/api/quant/history/status?symbols=${enc(symbols.join(","))}&interval=${enc(interval)}`
+    ),
+  cancelQuantHistorySync: () => jsonReq<QuantHistorySyncStatus>("/api/quant/history/cancel", "POST", {}),
   createQuantBot: (payload: {
     name: string;
     env: QuantEnv;

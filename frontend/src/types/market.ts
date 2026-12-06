@@ -196,6 +196,7 @@ export type QuantEnv = "simulated" | "live";
 export type QuantStrategyType = "trend_breakout" | "spot_grid" | "momentum_rotation";
 export type QuantInstrumentMode = "spot" | "swap";
 export type QuantLeverageMode = "volatility_target" | "signal_strength" | "fixed";
+export type QuantExecutionMode = "taker_market" | "maker_limit";
 export type QuantBotStatus = "running" | "paused" | "halted" | "error";
 
 export interface QuantCredentialStatus {
@@ -313,6 +314,7 @@ export interface QuantBacktestTrade {
   entry_price: number;
   exit_price: number;
   fee_usdt: number;
+  funding_usdt?: number;
   pnl_usdt: number;
   return_pct: number;
   reason: string;
@@ -326,10 +328,78 @@ export interface QuantBacktestResponse {
   start_time?: number | null;
   end_time?: number | null;
   bar_count?: number;
+  execution_mode?: QuantExecutionMode;
+  total_fee_usdt?: number;
+  total_funding_usdt?: number;
+  regime_skips?: number;
   metrics: BacktestMetrics;
   trades: QuantBacktestTrade[];
   equity_curve: BacktestEquityPoint[];
   warnings: string[];
+}
+
+export interface QuantWalkForwardFold {
+  fold_index: number;
+  train_start: number;
+  train_end: number;
+  test_start: number;
+  test_end: number;
+  best_params: Record<string, unknown>;
+  in_sample_return_pct: number;
+  out_sample_return_pct: number;
+  out_sample_max_dd_pct: number;
+  out_sample_win_rate_pct: number;
+  out_sample_trades: number;
+  out_sample_funding_usdt: number;
+}
+
+export interface QuantWalkForwardResponse {
+  strategy_type: QuantStrategyType;
+  symbols: string[];
+  interval: string;
+  budget_usdt: number;
+  start_time?: number | null;
+  end_time?: number | null;
+  bar_count?: number;
+  folds: QuantWalkForwardFold[];
+  oos_metrics: BacktestMetrics;
+  oos_equity_curve: BacktestEquityPoint[];
+  avg_in_sample_return_pct: number;
+  avg_out_sample_return_pct: number;
+  wfe_ratio: number;
+  overfit_risk: "low" | "medium" | "high";
+  summary: string;
+  warnings: string[];
+}
+
+export interface QuantHistoryCoverage {
+  symbol: string;
+  interval: string;
+  min_ts: number | null;
+  max_ts: number | null;
+  bar_count: number;
+  funding_count: number;
+  earliest_exchange_ts: number | null;
+}
+
+export interface QuantHistorySyncStatus {
+  job_id: string;
+  status: "idle" | "running" | "completed" | "cancelled" | "error";
+  symbols: string[];
+  interval: string;
+  target_start_ts: number | null;
+  target_end_ts: number | null;
+  current_symbol: string;
+  fetched_bars: number;
+  fetched_funding: number;
+  pages_done: number;
+  estimated_total_pages: number;
+  progress_pct: number;
+  message: string;
+  error: string;
+  started_at: number;
+  updated_at: number;
+  coverage: QuantHistoryCoverage[];
 }
 
 export interface QuantDashboardSnapshot {

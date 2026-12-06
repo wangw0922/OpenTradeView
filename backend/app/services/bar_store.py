@@ -7,6 +7,8 @@ import time
 from collections import OrderedDict
 from typing import Literal
 
+import numpy as np
+
 from app.core.cache import TTLCache
 from app.core.timeframes import (
     INCREMENTAL_PERIOD_MAP,
@@ -282,6 +284,107 @@ class BarStoreService:
                         if not cached:
                             raise
         return cached
+
+    def read_ohlcv_arrays(
+        self,
+        symbol: str,
+        interval: str,
+        start_ts: int | None = None,
+        end_ts: int | None = None,
+        session_mode: Literal["eth", "rth"] = "eth",
+    ) -> dict[str, np.ndarray]:
+        """直接从 SQLite 批量读取 K 线并转为 NumPy 数组，用于百万级快速向量化回测。"""
+        sym = symbol.strip().upper()
+        clauses = ["symbol = ?", "interval = ?"]
+        params: list[object] = [sym, interval]
+        if start_ts is not None:
+            clauses.append("ts >= ?")
+            params.append(int(start_ts))
+        if end_ts is not None:
+            clauses.append("ts <= ?")
+            params.append(int(end_ts))
+        if session_mode == "rth" and _is_us_rth_filterable(sym, interval):
+            clauses.append("session = 'regular'")
+        with get_db(self.db_path) as conn:
+            rows = conn.execute(
+                f"SELECT ts, open, high, low, close, volume FROM bars WHERE {' AND '.join(clauses)} ORDER BY ts ASC",
+                tuple(params),
+            ).fetchall()
+        if not rows:
+            return {
+                "ts": np.empty(0, dtype=np.int64),
+                "open": np.empty(0, dtype=np.float64),
+                "high": np.empty(0, dtype=np.float64),
+                "low": np.empty(0, dtype=np.float64),
+                "close": np.empty(0, dtype=np.float64),
+                "volume": np.empty(0, dtype=np.float64),
+            }
+        mat = np.asarray(rows, dtype=np.float64)
+        return {
+            "ts": mat[:, 0].astype(np.int64),
+            "open": mat[:, 1],
+            "high": mat[:, 2],
+            "low": mat[:, 3],
+            "close": mat[:, 4],
+            "volume": mat[:, 5],
+        }
+
+    def get_range_coverage(self, symbol: str, interval: str) -> tuple[int | None, int | None, int]:
+        """查询指定品种与周期在本地 SQLite 中的最早时间、最晚时间与总根数。"""
+        sym = symbol.strip().upper()
+        with get_db(self.db_path) as conn:
+            row = conn.execute(
+                "SELECT MIN(ts) AS min_ts, MAX(ts) AS max_ts, COUNT(*) AS cnt FROM bars WHERE symbol = ? AND interval = ?",
+                (sym, interval),
+            ).fetchone()
+        if not row or not row["cnt"]:
+            return None, None, 0
+        return int(row["min_ts"]), int(row["max_ts"]), int(row["cnt"])
+
+    def save_funding_rates(self, symbol: str, rates: list[tuple[int, float]]) -> int:
+        """批量保存永续合约 8 小时历史资金费率到本地 SQLite。"""
+        if not rates:
+            return 0
+        sym = symbol.strip().upper()
+        rows = [(sym, int(ts), float(rate)) for ts, rate in rates]
+        with get_db(self.db_path, write=True) as conn:
+            conn.executemany(
+                "INSERT OR REPLACE INTO quant_funding_rates (symbol, ts, funding_rate) VALUES (?, ?, ?)",
+                rows,
+            )
+        return len(rows)
+
+    def read_funding_rates(
+        self,
+        symbol: str,
+        start_ts: int | None = None,
+        end_ts: int | None = None,
+    ) -> dict[int, float]:
+        """读取指定品种的本地历史资金费率字典 {ts_sec: rate}。"""
+        sym = symbol.strip().upper()
+        clauses = ["symbol = ?"]
+        params: list[object] = [sym]
+        if start_ts is not None:
+            clauses.append("ts >= ?")
+            params.append(int(start_ts))
+        if end_ts is not None:
+            clauses.append("ts <= ?")
+            params.append(int(end_ts))
+        with get_db(self.db_path) as conn:
+            rows = conn.execute(
+                f"SELECT ts, funding_rate FROM quant_funding_rates WHERE {' AND '.join(clauses)} ORDER BY ts ASC",
+                tuple(params),
+            ).fetchall()
+        return {int(r[0]): float(r[1]) for r in rows}
+
+    def get_funding_count(self, symbol: str) -> int:
+        sym = symbol.strip().upper()
+        with get_db(self.db_path) as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM quant_funding_rates WHERE symbol = ?",
+                (sym,),
+            ).fetchone()
+        return int(row["cnt"]) if row and row["cnt"] else 0
 
     async def get_bars(
         self,

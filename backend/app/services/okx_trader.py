@@ -495,7 +495,7 @@ class OkxTrader:
         side: Literal["buy", "sell"],
         sz: float,
         *,
-        ord_type: Literal["market", "limit"] = "market",
+        ord_type: Literal["market", "limit", "post_only"] = "market",
         px: float | None = None,
         reduce_only: bool = False,
         sl_trigger_px: float | None = None,
@@ -527,7 +527,7 @@ class OkxTrader:
             if reduce_only:
                 body["reduceOnly"] = True
 
-        if ord_type == "limit":
+        if ord_type in ("limit", "post_only"):
             if px is None or px <= 0:
                 raise OkxApiError("限价单必须提供有效价格")
             q_px = quantize_price(px, rule.tick_sz)
@@ -647,6 +647,85 @@ class OkxTrader:
             "/api/v5/trade/cancel-order",
             body={"instId": inst_id.strip().upper(), "ordId": ord_id},
         )
+
+    async def fetch_open_orders(self, creds: OkxCredentials, inst_id: str) -> list[dict[str, Any]]:
+        """查询指定标的当前未成交挂单列表。"""
+        upper = inst_id.strip().upper()
+        rows = await self._private_request(
+            creds,
+            "GET",
+            "/api/v5/trade/orders-pending",
+            params={"instId": upper},
+        )
+        return [
+            {
+                "ord_id": str(r.get("ordId") or ""),
+                "side": str(r.get("side") or ""),
+                "ord_type": str(r.get("ordType") or ""),
+                "px": clean_float(r.get("px"), 0.0) or 0.0,
+                "sz": clean_float(r.get("sz"), 0.0) or 0.0,
+                "state": str(r.get("state") or ""),
+            }
+            for r in rows
+            if r.get("ordId")
+        ]
+
+    async def fetch_funding_rate_history(
+        self,
+        env: QuantEnv,
+        inst_id: str,
+        start_ts: int,
+        end_ts: int,
+        *,
+        max_pages: int = 40,
+    ) -> list[tuple[int, float]]:
+        """分页拉取欧易永续合约 8 小时结算资金费率历史 [(ts_sec, rate)]。"""
+        upper = inst_id.strip().upper()
+        if not upper.endswith("-SWAP") or end_ts <= start_ts:
+            return []
+        cursor_ms = (int(end_ts) + 28800) * 1000
+        collected: dict[int, float] = {}
+
+        for _ in range(max(1, int(max_pages))):
+            rows: list[dict[str, Any]] | None = None
+            for attempt in range(2):
+                try:
+                    rows = await self._public_get(
+                        env,
+                        "/api/v5/public/funding-rate-history",
+                        {"instId": upper, "after": str(cursor_ms), "limit": "100"},
+                    )
+                    break
+                except Exception:
+                    if attempt == 0:
+                        await asyncio.sleep(0.4)
+                    else:
+                        rows = None
+            if not rows:
+                break
+            oldest_ms: int | None = None
+            for r in rows:
+                ft_raw = r.get("fundingTime")
+                if not ft_raw:
+                    continue
+                try:
+                    ft_ms = int(float(ft_raw))
+                except (TypeError, ValueError):
+                    continue
+                oldest_ms = ft_ms if oldest_ms is None else min(oldest_ms, ft_ms)
+                ts_sec = (round((ft_ms // 1000) / 3600) * 3600)
+                raw_rate = r.get("realizedRate") or r.get("fundingRate")
+                rate_val = clean_float(raw_rate, 0.0)
+                if rate_val is not None and start_ts - 28800 <= ts_sec <= end_ts + 28800:
+                    collected[ts_sec] = float(rate_val)
+            if oldest_ms is None or oldest_ms == cursor_ms:
+                break
+            cursor_ms = oldest_ms
+            if oldest_ms // 1000 <= start_ts:
+                break
+            await asyncio.sleep(0.06)
+
+        return sorted(collected.items())
 
     async def get_order(self, creds: OkxCredentials, inst_id: str, ord_id: str) -> dict[str, Any]:
         """查询订单成交详情（含均价、成交量与手续费）。"""
