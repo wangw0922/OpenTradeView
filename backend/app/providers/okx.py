@@ -10,7 +10,7 @@ from app.config import settings
 from app.core.cache import TTLCache
 from app.core.http_safe import get_http_client
 from app.core.indicators import clean_float
-from app.core.timeframes import ALIGN_STEP_SECONDS, aggregate_bars
+from app.core.timeframes import ALIGN_STEP_SECONDS, aggregate_bars, interval_to_seconds
 from app.models import BarModel, FundamentalsResponse, QuoteModel, SearchResultModel
 from app.providers.base import MarketDataProvider
 from app.sessions import classify_bar_session, is_crypto_swap_symbol, to_okx_inst_id
@@ -180,6 +180,87 @@ class OkxProvider(MarketDataProvider):
 
     async def fetch_bars_deep_history(self, symbol: str, interval: str) -> list[BarModel]:
         return await self.fetch_bars(symbol, interval, period=None, _history_pages=9)
+
+    async def fetch_bars_range(
+        self,
+        symbol: str,
+        interval: str,
+        start_ts: int,
+        end_ts: int,
+        *,
+        max_pages: int = 35,
+    ) -> list[BarModel]:
+        """按起止时间向欧易分页拉取历史 K 线，支持多页翻页与限频重试。"""
+        sym = symbol.strip().upper()
+        inst_id = to_okx_inst_id(sym)
+        is_swap = is_crypto_swap_symbol(sym)
+        spec = _OKX_RESAMPLE_MAP.get(interval)
+        base_iv = spec[0] if spec else interval
+        okx_bar = _OKX_NATIVE_BAR_MAP.get(base_iv)
+        if not okx_bar:
+            raise ValueError(f"不支持的 OKX K线周期: {interval}")
+
+        base_step_sec = max(60, interval_to_seconds(base_iv))
+        now_ts = int(time.time())
+        eff_end_ts = min(int(end_ts), now_ts)
+        if eff_end_ts <= int(start_ts):
+            return []
+
+        cursor_ms = (eff_end_ts + base_step_sec) * 1000
+        all_rows: list[list[Any]] = []
+        oldest_ms: int | None = None
+
+        if eff_end_ts >= now_ts - base_step_sec * 1200:
+            candle_params: dict[str, Any] = {"instId": inst_id, "bar": okx_bar, "limit": "300"}
+            if eff_end_ts < now_ts - base_step_sec:
+                candle_params["after"] = str(cursor_ms)
+            try:
+                rows = await self._get_data("/api/v5/market/candles", candle_params)
+            except Exception:
+                rows = []
+            if rows:
+                all_rows.extend(rows)
+                try:
+                    last_ms = int(float(rows[-1][0]))
+                    cursor_ms = last_ms
+                    oldest_ms = last_ms
+                except (TypeError, ValueError):
+                    pass
+
+        for _ in range(max(0, int(max_pages))):
+            if oldest_ms is not None and oldest_ms // 1000 <= int(start_ts):
+                break
+            more: list[Any] | None = None
+            for attempt in range(2):
+                try:
+                    more = await self._get_data(
+                        "/api/v5/market/history-candles",
+                        {"instId": inst_id, "bar": okx_bar, "after": str(cursor_ms), "limit": "100"},
+                    )
+                    break
+                except Exception:
+                    if attempt == 0:
+                        await asyncio.sleep(0.5)
+                    else:
+                        more = None
+            if not more:
+                break
+            all_rows.extend(more)
+            try:
+                next_cursor = int(float(more[-1][0]))
+            except (TypeError, ValueError):
+                break
+            oldest_ms = next_cursor if oldest_ms is None else min(oldest_ms, next_cursor)
+            if next_cursor == cursor_ms:
+                break
+            cursor_ms = next_cursor
+            if oldest_ms // 1000 <= int(start_ts):
+                break
+            await asyncio.sleep(0.06)
+
+        raw_bars = parse_okx_candles(sym, all_rows, base_iv, is_swap=is_swap)
+        final_bars = aggregate_bars(sym, raw_bars, spec[1], interval) if spec else raw_bars
+        return [b for b in final_bars if int(start_ts) <= b.ts <= eff_end_ts]
 
     async def fetch_quote(self, symbol: str) -> QuoteModel:
         sym = symbol.strip().upper()

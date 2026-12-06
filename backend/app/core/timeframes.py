@@ -51,6 +51,14 @@ RESAMPLE_SPEC: dict[str, tuple[str, int]] = {
 }
 VALID_INTERVAL_PATTERN = "^(1m|2m|3m|5m|10m|15m|30m|1h|2h|4h|6h|12h|1d|1wk|1mo)$"
 
+
+def interval_to_seconds(interval: str) -> int:
+    """将 K 线周期字符串换算为单根周期秒数。"""
+    if interval in INTRADAY_INTERVAL_SECONDS:
+        return INTRADAY_INTERVAL_SECONDS[interval]
+    extra = {"1d": 86400, "1wk": 604800, "1mo": 2592000}
+    return extra.get(interval, 900)
+
 CATEGORY_BY_MARKET: dict[str, str] = {
     "us_equity": "美股/ETF",
     "futures": "期货/贵金属/外汇",

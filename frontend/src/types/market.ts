@@ -323,6 +323,9 @@ export interface QuantBacktestResponse {
   symbols: string[];
   interval: string;
   budget_usdt: number;
+  start_time?: number | null;
+  end_time?: number | null;
+  bar_count?: number;
   metrics: BacktestMetrics;
   trades: QuantBacktestTrade[];
   equity_curve: BacktestEquityPoint[];

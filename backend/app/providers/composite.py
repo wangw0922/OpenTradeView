@@ -40,6 +40,17 @@ class CompositeMarketDataProvider(MarketDataProvider):
     async def fetch_bars_deep_history(self, symbol: str, interval: str) -> list[BarModel]:
         return await self._pick(symbol).fetch_bars_deep_history(symbol, interval)
 
+    async def fetch_bars_range(
+        self,
+        symbol: str,
+        interval: str,
+        start_ts: int,
+        end_ts: int,
+        *,
+        max_pages: int = 35,
+    ) -> list[BarModel]:
+        return await self._pick(symbol).fetch_bars_range(symbol, interval, start_ts, end_ts, max_pages=max_pages)
+
     async def fetch_quote(self, symbol: str) -> QuoteModel:
         return await self._pick(symbol).fetch_quote(symbol)
 

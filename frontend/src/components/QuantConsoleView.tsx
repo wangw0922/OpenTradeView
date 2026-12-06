@@ -76,6 +76,39 @@ const ACTION_LABEL: Record<string, string> = {
   update_sl: "移止损",
 };
 
+type BacktestDatePreset = "7d" | "30d" | "90d" | "180d" | "custom";
+
+function toLocalDateInputValue(date: Date): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  const d = String(date.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+function shiftDaysDateInput(daysBack: number): string {
+  const dt = new Date();
+  dt.setDate(dt.getDate() - daysBack);
+  return toLocalDateInputValue(dt);
+}
+
+const INTERVAL_SEC_MAP: Record<string, number> = {
+  "1m": 60,
+  "2m": 120,
+  "3m": 180,
+  "5m": 300,
+  "10m": 600,
+  "15m": 900,
+  "30m": 1800,
+  "1h": 3600,
+  "2h": 7200,
+  "4h": 14400,
+  "6h": 21600,
+  "12h": 43200,
+  "1d": 86400,
+  "1wk": 604800,
+  "1mo": 2592000,
+};
+
 function MiniEquitySparkline({ points, base }: { points: Array<QuantEquityPoint | BacktestEquityPoint>; base: number }) {
   if (!points || points.length < 2) {
     return <div className="h-14 flex items-center justify-center text-[11px] text-[var(--tv-text-muted)]">等待净值采样...</div>;
@@ -142,6 +175,9 @@ export function QuantConsoleView() {
   const [instLoading, setInstLoading] = useState(false);
   const [backtestRes, setBacktestRes] = useState<QuantBacktestResponse | null>(null);
   const [backtestLoading, setBacktestLoading] = useState(false);
+  const [backtestPreset, setBacktestPreset] = useState<BacktestDatePreset>("30d");
+  const [backtestStartDate, setBacktestStartDate] = useState(() => shiftDaysDateInput(30));
+  const [backtestEndDate, setBacktestEndDate] = useState(() => toLocalDateInputValue(new Date()));
 
   // 密钥与飞书/电报设置表单
   const [simKey, setSimKey] = useState({ apiKey: "", secretKey: "", passphrase: "" });
@@ -227,6 +263,27 @@ export function QuantConsoleView() {
     return instruments.filter((it) => (instMode === "swap" ? it.inst_type === "SWAP" : it.inst_type === "SPOT"));
   }, [instruments, instMode]);
 
+  const estimatedBacktestBars = useMemo(() => {
+    if (!backtestStartDate || !backtestEndDate) return 0;
+    const startMs = new Date(`${backtestStartDate}T00:00:00`).getTime();
+    const endMs = Math.min(Date.now(), new Date(`${backtestEndDate}T23:59:59`).getTime());
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) return 0;
+    const stepSec = INTERVAL_SEC_MAP[interval] ?? 900;
+    return Math.max(1, Math.round((endMs - startMs) / 1000 / stepSec));
+  }, [backtestStartDate, backtestEndDate, interval]);
+
+  const handleSelectBacktestPreset = (preset: Exclude<BacktestDatePreset, "custom">) => {
+    const daysMap: Record<Exclude<BacktestDatePreset, "custom">, number> = {
+      "7d": 7,
+      "30d": 30,
+      "90d": 90,
+      "180d": 180,
+    };
+    setBacktestPreset(preset);
+    setBacktestStartDate(shiftDaysDateInput(daysMap[preset]));
+    setBacktestEndDate(toLocalDateInputValue(new Date()));
+  };
+
   const applyBasket = (bid: string, targetMode: QuantInstrumentMode = instMode) => {
     setBasketId(bid);
     const b = baskets.find((x) => x.id === bid);
@@ -281,6 +338,17 @@ export function QuantConsoleView() {
   };
 
   const handleRunBacktest = async () => {
+    if (!backtestStartDate || !backtestEndDate) {
+      setErrMsg("请选择回测开始和结束日期");
+      return;
+    }
+    const startSec = Math.floor(new Date(`${backtestStartDate}T00:00:00`).getTime() / 1000);
+    const rawEndSec = Math.floor(new Date(`${backtestEndDate}T23:59:59`).getTime() / 1000);
+    const endSec = Math.min(Math.floor(Date.now() / 1000), rawEndSec);
+    if (!Number.isFinite(startSec) || !Number.isFinite(endSec) || endSec <= startSec) {
+      setErrMsg("回测结束日期必须晚于开始日期");
+      return;
+    }
     setBacktestLoading(true);
     setErrMsg(null);
     try {
@@ -295,6 +363,8 @@ export function QuantConsoleView() {
         risk_per_trade_pct: Math.max(0.5, Number(riskPerTradePct) || 3),
         max_daily_loss_pct: Math.max(1, Number(maxDailyLossPct) || 8),
         max_drawdown_pct: Math.max(2, Number(maxDrawdownPct) || 15),
+        start_time: startSec,
+        end_time: endSec,
         params: buildParamsPayload(),
       });
       setBacktestRes(res);
@@ -1001,6 +1071,85 @@ export function QuantConsoleView() {
                   风控保护说明：{instMode === "swap" ? "永续合约触及亏损红线将立即自动全平并停机防爆仓。" : "无杠杆现货触及亏损红线将只停新买单、保留已有现货绝不割地板价。"}
                 </div>
 
+                {/* 回测时间段设置 */}
+                <div className="rounded-lg border border-[var(--tv-border)] bg-[var(--tv-bg)]/60 p-3 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-semibold">回测时间段设置</span>
+                    <div className="flex flex-wrap items-center gap-1">
+                      {([
+                        { id: "7d", label: "近 7 天" },
+                        { id: "30d", label: "近 30 天" },
+                        { id: "90d", label: "近 90 天" },
+                        { id: "180d", label: "近 180 天" },
+                      ] as const).map((item) => (
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() => handleSelectBacktestPreset(item.id)}
+                          className={`px-2 py-0.5 rounded text-[10px] border cursor-pointer transition ${
+                            backtestPreset === item.id
+                              ? "border-[var(--tv-accent)] bg-[#2962ff]/15 text-[var(--tv-accent)] font-semibold"
+                              : "border-[var(--tv-border)] text-[var(--tv-text-muted)] hover:text-[var(--tv-text)]"
+                          }`}
+                        >
+                          {item.label}
+                        </button>
+                      ))}
+                      <button
+                        type="button"
+                        onClick={() => setBacktestPreset("custom")}
+                        className={`px-2 py-0.5 rounded text-[10px] border cursor-pointer transition ${
+                          backtestPreset === "custom"
+                            ? "border-[var(--tv-accent)] bg-[#2962ff]/15 text-[var(--tv-accent)] font-semibold"
+                            : "border-[var(--tv-border)] text-[var(--tv-text-muted)] hover:text-[var(--tv-text)]"
+                        }`}
+                      >
+                        自定义
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="text-[10px] text-[var(--tv-text-muted)]">开始日期</label>
+                      <input
+                        type="date"
+                        max={toLocalDateInputValue(new Date())}
+                        value={backtestStartDate}
+                        onChange={(e) => {
+                          setBacktestStartDate(e.target.value);
+                          setBacktestPreset("custom");
+                        }}
+                        className="mt-0.5 w-full px-2 py-1 rounded bg-[var(--tv-panel)] border border-[var(--tv-border)] font-mono text-[11px] outline-none focus:border-[var(--tv-accent)]"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[10px] text-[var(--tv-text-muted)]">结束日期</label>
+                      <input
+                        type="date"
+                        max={toLocalDateInputValue(new Date())}
+                        value={backtestEndDate}
+                        onChange={(e) => {
+                          setBacktestEndDate(e.target.value);
+                          setBacktestPreset("custom");
+                        }}
+                        className="mt-0.5 w-full px-2 py-1 rounded bg-[var(--tv-panel)] border border-[var(--tv-border)] font-mono text-[11px] outline-none focus:border-[var(--tv-accent)]"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] text-[var(--tv-text-muted)]">
+                    <span>
+                      预计约 <strong className="font-mono text-[var(--tv-text)]">{estimatedBacktestBars.toLocaleString("zh-CN")}</strong> 根 {interval} K线
+                    </span>
+                    {estimatedBacktestBars > 3500 && (
+                      <span className="text-[#f59e0b]">
+                        超过单次约 3500 根拉取上限，建议切换 1h / 4h 周期测长区间
+                      </span>
+                    )}
+                  </div>
+                </div>
+
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                   <label className="flex items-center gap-1.5 text-[11px] cursor-pointer">
                     <input type="checkbox" checked={autoStartOnCreate} onChange={(e) => setAutoStartOnCreate(e.target.checked)} />
@@ -1100,8 +1249,15 @@ export function QuantConsoleView() {
             {backtestRes && (
               <div className="rounded-xl border border-[var(--tv-border)] bg-[var(--tv-panel)] p-4 space-y-3 text-xs">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="font-bold text-sm">
-                    真实历史 K 线回测成绩单 · {STRATEGY_LABEL[backtestRes.strategy_type]}（初始本金 {backtestRes.budget_usdt} USDT · 含真实手续费与滑点）
+                  <div>
+                    <div className="font-bold text-sm">
+                      真实历史 K 线回测成绩单 · {STRATEGY_LABEL[backtestRes.strategy_type]}（初始本金 {backtestRes.budget_usdt} USDT · 含真实手续费与滑点）
+                    </div>
+                    {backtestRes.start_time && backtestRes.end_time && (
+                      <div className="text-[11px] text-[var(--tv-text-muted)] mt-0.5">
+                        实际回测区间：{formatUnixTime(backtestRes.start_time, timezone)} ~ {formatUnixTime(backtestRes.end_time, timezone)} · 共 {(backtestRes.bar_count ?? 0).toLocaleString("zh-CN")} 根 {backtestRes.interval} K线
+                      </div>
+                    )}
                   </div>
                   <button
                     type="button"
@@ -1149,6 +1305,7 @@ export function QuantConsoleView() {
                       <thead className="bg-[var(--tv-bg)] text-[var(--tv-text-muted)] sticky top-0">
                         <tr>
                           <th className="p-2">标的</th>
+                          <th className="p-2">平仓时间</th>
                           <th className="p-2">方向/杠杆</th>
                           <th className="p-2">开仓价</th>
                           <th className="p-2">平仓价</th>
@@ -1161,6 +1318,7 @@ export function QuantConsoleView() {
                         {backtestRes.trades.slice(-20).reverse().map((tr, i) => (
                           <tr key={i} className="border-t border-[var(--tv-border)]/60">
                             <td className="p-2 font-mono font-medium">{tr.symbol}</td>
+                            <td className="p-2 font-mono text-[var(--tv-text-muted)] whitespace-nowrap">{formatUnixTime(tr.exit_time, timezone)}</td>
                             <td className={`p-2 ${tr.side === "long" ? "text-[#26a69a]" : "text-[#ef5350]"}`}>{tr.side === "long" ? "做多" : "做空"} {tr.leverage}x</td>
                             <td className="p-2 font-mono">{formatPrice(tr.entry_price)}</td>
                             <td className="p-2 font-mono">{formatPrice(tr.exit_price)}</td>

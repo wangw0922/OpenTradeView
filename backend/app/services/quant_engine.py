@@ -16,6 +16,7 @@ from app.core.crypto_vault import decrypt_secret, encrypt_secret, mask_secret
 from app.core.http_safe import validate_safe_url
 from app.core.periodic import PeriodicTask
 from app.core.repo import loads_json
+from app.core.timeframes import interval_to_seconds
 from app.db import get_db
 from app.models import (
     BarModel,
@@ -1046,11 +1047,51 @@ class QuantEngine(PeriodicTask):
         symbols = self._normalize_symbols(req.symbols, req.instrument_mode)
         bars_map: dict[str, list[BarModel]] = {}
         rules_map: dict[str, Any] = {}
+        pre_warnings: list[str] = []
+
+        if req.start_time is not None or req.end_time is not None:
+            now_ts = int(time.time())
+            eff_end = min(req.end_time, now_ts) if req.end_time is not None else now_ts
+            eff_start = req.start_time if req.start_time is not None else max(0, eff_end - 30 * 86400)
+            if eff_end <= eff_start:
+                raise ValueError("回测结束时间必须晚于开始时间")
+
+            sem = asyncio.Semaphore(3)
+            step_sec = max(60, interval_to_seconds(req.interval))
+
+            async def _load_range(sym: str) -> None:
+                async with sem:
+                    bars = await self.bar_store.get_bars_in_range(
+                        sym, req.interval, eff_start, eff_end, warmup_bars=60, max_pages=35
+                    )
+                    bars_map[sym] = bars
+                    if bars and bars[0].ts > eff_start + step_sec * 4:
+                        expected_bars = max(1, (eff_end - eff_start) // step_sec)
+                        earliest_str = datetime.fromtimestamp(bars[0].ts, tz=timezone.utc).strftime("%Y-%m-%d")
+                        if expected_bars > 3500:
+                            pre_warnings.append(
+                                f"{sym} 所选区间约 {expected_bars} 根 {req.interval} K线，超过单次最大约 3500 根拉取上限"
+                                f"（实际从 {earliest_str} 开始），建议改用 1h 或 4h 周期回测更长跨度"
+                            )
+                        else:
+                            pre_warnings.append(f"{sym} 在欧易最早可用历史数据始于 {earliest_str}，已按可用区间回测")
+                    try:
+                        rules_map[sym] = await self.trader.get_instrument_rule("live", sym)
+                    except Exception:
+                        pass
+
+            await asyncio.gather(*(_load_range(s) for s in symbols))
+            req_norm = req.model_copy(update={"symbols": symbols, "start_time": eff_start, "end_time": eff_end})
+            res = run_quant_backtest(req_norm, bars_map, rules_map)
+            if pre_warnings:
+                return res.model_copy(update={"warnings": list(dict.fromkeys([*pre_warnings, *res.warnings]))})
+            return res
+
         sem = asyncio.Semaphore(4)
 
         async def _load(sym: str) -> None:
             async with sem:
-                resp = await self.bar_store.get_bars(symbol=sym, interval=req.interval, session_mode="eth", limit=400, refresh=True)
+                resp = await self.bar_store.get_bars(symbol=sym, interval=req.interval, session_mode="eth", limit=1200, refresh=True)
                 bars_map[sym] = resp.bars
                 try:
                     rules_map[sym] = await self.trader.get_instrument_rule("live", sym)

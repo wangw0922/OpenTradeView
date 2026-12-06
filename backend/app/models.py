@@ -1,7 +1,7 @@
 """Pydantic 数据模型定义（基于继承与共享类型收口重复字段）。"""
 
 from typing import Annotated, Any, Literal
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 INTERVAL_REGEX = "^(1m|2m|3m|5m|10m|15m|30m|1h|2h|4h|6h|12h|1d|1wk|1mo)$"
 SymbolStr = Annotated[str, Field(min_length=1, max_length=32)]
@@ -525,7 +525,15 @@ class QuantBacktestRequest(BaseModel):
     max_drawdown_pct: float = Field(default=15.0, ge=2.0, le=90.0)
     fee_rate: float = Field(default=0.001, ge=0.0, le=0.02)
     slippage_bps: float = Field(default=2.0, ge=0.0, le=100.0)
+    start_time: int | None = Field(default=None, ge=0)
+    end_time: int | None = Field(default=None, ge=0)
     params: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _validate_time_range(self) -> "QuantBacktestRequest":
+        if self.start_time is not None and self.end_time is not None and self.end_time <= self.start_time:
+            raise ValueError("回测结束时间必须晚于开始时间")
+        return self
 
 
 class QuantBacktestTradeModel(BaseModel):
@@ -549,6 +557,9 @@ class QuantBacktestResponse(BaseModel):
     symbols: list[str]
     interval: str
     budget_usdt: float
+    start_time: int | None = None
+    end_time: int | None = None
+    bar_count: int = 0
     metrics: BacktestMetricsModel
     trades: list[QuantBacktestTradeModel]
     equity_curve: list[BacktestEquityPointModel]

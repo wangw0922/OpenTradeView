@@ -523,9 +523,18 @@ def run_quant_backtest(
     10 USDT 碎股/碎币多品种组合回测器（与实盘同源策略 + 真实手续费/滑点 + 逐仓爆仓 + 分级熔断）。
     """
     warnings: list[str] = []
-    symbols = [s.strip().upper() for s in req.symbols if s.strip() and bars_by_symbol.get(s.strip().upper())]
+    raw_symbols = [s.strip().upper() for s in req.symbols if s.strip() and bars_by_symbol.get(s.strip().upper())]
+    trimmed_bars: dict[str, list[BarModel]] = {}
+    for sym in raw_symbols:
+        s_bars = bars_by_symbol[sym]
+        if req.end_time is not None:
+            s_bars = [b for b in s_bars if b.ts <= req.end_time]
+        if s_bars:
+            trimmed_bars[sym] = s_bars
+
+    symbols = [s for s in raw_symbols if s in trimmed_bars]
     if not symbols:
-        raise ValueError("所选标的均无有效历史 K 线数据，无法回测")
+        raise ValueError("所选标的在指定时间段内均无有效历史 K 线数据，无法回测")
 
     rules = rules_by_symbol or {}
     default_rule_map: dict[str, QuantInstrumentRuleModel] = {}
@@ -542,10 +551,10 @@ def run_quant_backtest(
                 tick_sz=0.01,
                 ct_val=1.0,
                 max_lever=1 if inst_type == "SPOT" else min(50, req.max_leverage),
-                last_price=float(bars_by_symbol[sym][-1].close),
+                last_price=float(trimmed_bars[sym][-1].close),
             )
         default_rule_map[sym] = r
-        last_px = r.last_price or float(bars_by_symbol[sym][-1].close)
+        last_px = r.last_price or float(trimmed_bars[sym][-1].close)
         min_notional = r.min_sz * (r.ct_val if r.inst_type == "SWAP" else 1.0) * last_px
         max_possible_notional = req.budget_usdt * (1 if r.inst_type == "SPOT" else min(req.max_leverage, r.max_lever, 50))
         if min_notional > max_possible_notional:
@@ -554,12 +563,12 @@ def run_quant_backtest(
             )
 
     # 对齐共同时间轴
-    all_ts = sorted({b.ts for sym in symbols for b in bars_by_symbol[sym]})
-    if len(all_ts) < 25:
+    all_ts = sorted({b.ts for sym in symbols for b in trimmed_bars[sym]})
+    if req.start_time is None and len(all_ts) < 25:
         raise ValueError("有效历史 K 线少于 25 根，请切换周期或检查标的")
 
     bar_lookup: dict[str, dict[int, BarModel]] = {
-        sym: {b.ts: b for b in bars_by_symbol[sym]} for sym in symbols
+        sym: {b.ts: b for b in trimmed_bars[sym]} for sym in symbols
     }
     history_acc: dict[str, list[BarModel]] = {sym: [] for sym in symbols}
     last_known_price: dict[str, float] = {}
@@ -581,9 +590,18 @@ def run_quant_backtest(
         primary = symbols[0]
         if len(symbols) > 1:
             warnings.append(f"自动网格回测将集中使用全部 {req.budget_usdt:.2f} USDT 预算运行主标的 {primary}（避免 10 美金拆散后不够每格最小下单量）")
-        p_bars = bars_by_symbol[primary]
+        p_bars = trimmed_bars[primary]
+        if req.start_time is not None:
+            warmup_bars = [b for b in p_bars if b.ts < req.start_time]
+            eval_bars = [b for b in p_bars if b.ts >= req.start_time]
+            if len(eval_bars) < 5:
+                raise ValueError("所选时间段内有效 K 线少于 5 根，请扩大时间范围或调整周期")
+        else:
+            warmup_bars = []
+            eval_bars = p_bars
         rule = default_rule_map[primary]
-        rec = recommend_grid_range(p_bars[: max(20, len(p_bars) // 3)], int(req.params.get("grid_count", 8)))
+        rec_source = warmup_bars if len(warmup_bars) >= 15 else eval_bars[: max(20, len(eval_bars) // 3)]
+        rec = recommend_grid_range(rec_source, int(req.params.get("grid_count", 8)))
         lower = float(req.params.get("lower_price") or rec["lower_price"])
         upper = float(req.params.get("upper_price") or rec["upper_price"])
         grid_count = max(3, min(30, int(req.params.get("grid_count", 8))))
@@ -592,7 +610,7 @@ def run_quant_backtest(
         levels = [lower + i * (upper - lower) / grid_count for i in range(grid_count + 1)]
         grid_lots: dict[int, dict[str, Any]] = {}  # grid_idx -> {qty, entry_px, entry_ts, fee}
 
-        for bar in p_bars:
+        for bar in eval_bars:
             px = float(bar.close)
             day_str = datetime.fromtimestamp(bar.ts, tz=timezone.utc).date().isoformat()
             pos_val = sum(lot["qty"] * px for lot in grid_lots.values())
@@ -665,6 +683,9 @@ def run_quant_backtest(
             symbols=[primary],
             interval=req.interval,
             budget_usdt=req.budget_usdt,
+            start_time=eval_bars[0].ts,
+            end_time=eval_bars[-1].ts,
+            bar_count=len(eval_bars),
             metrics=metrics,
             trades=trades[-150:],
             equity_curve=_downsample_equity_points(equity_points),
@@ -721,12 +742,15 @@ def run_quant_backtest(
         )
 
     for ts in all_ts:
-        bar_idx += 1
         for sym in symbols:
             if (b := bar_lookup[sym].get(ts)) is not None:
                 history_acc[sym].append(b)
                 last_known_price[sym] = float(b.close)
 
+        if req.start_time is not None and ts < req.start_time:
+            continue
+
+        bar_idx += 1
         if halted:
             break
 
@@ -923,12 +947,14 @@ def run_quant_backtest(
                 locked_val += max(0.0, pos["margin"] + _unrealized(pos, px))
         equity_points.append((ts, cash + locked_val))
 
+    if not equity_points:
+        raise ValueError("所选时间段内有效 K 线不足，请扩大时间范围或调整周期")
+
     # 回测结束结算未平仓以统计完整指标
-    last_ts = all_ts[-1]
+    last_ts = equity_points[-1][0]
     for sym in list(positions.keys()):
         _close_pos(sym, last_known_price.get(sym, positions[sym]["entry_px"]), last_ts, "回测期末结算平仓")
-    if equity_points:
-        equity_points[-1] = (last_ts, cash)
+    equity_points[-1] = (last_ts, cash)
 
     metrics = _compute_backtest_metrics(req.budget_usdt, equity_points, trades)
     return QuantBacktestResponse(
@@ -936,6 +962,9 @@ def run_quant_backtest(
         symbols=symbols,
         interval=req.interval,
         budget_usdt=req.budget_usdt,
+        start_time=equity_points[0][0],
+        end_time=equity_points[-1][0],
+        bar_count=len(equity_points),
         metrics=metrics,
         trades=trades[-150:],
         equity_curve=_downsample_equity_points(equity_points),

@@ -201,6 +201,8 @@ export const api = {
     max_drawdown_pct: number;
     fee_rate?: number;
     slippage_bps?: number;
+    start_time?: number;
+    end_time?: number;
     params?: Record<string, unknown>;
   }) => jsonReq<QuantBacktestResponse>("/api/quant/backtest", "POST", payload),
   createQuantBot: (payload: {
