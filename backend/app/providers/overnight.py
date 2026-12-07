@@ -14,6 +14,7 @@ import json
 import logging
 import random
 import string
+import time as _time
 from datetime import datetime, time, timedelta, timezone
 from typing import Any
 
@@ -23,7 +24,7 @@ from app.core.cache import TTLCache
 from app.core.http_safe import get_http_client
 from app.core.indicators import clean_float
 from app.models import BarModel
-from app.sessions import ET_TZ, is_us_equity_symbol
+from app.sessions import ET_TZ, classify_us_equity_session, is_us_equity_symbol
 
 logger = logging.getLogger("openview.overnight")
 
@@ -53,8 +54,8 @@ OVERNIGHT_FETCH_SPECS: dict[str, tuple[str, str, str, int | None]] = {
     "12h": ("hour", "week", "3month", 43200),
 }
 
-_RAW_CACHE: TTLCache[tuple[str, str, str], list[BarModel]] = TTLCache(maxsize=512, default_ttl=45.0)
-_BOATS_CACHE: TTLCache[tuple[str, int], list[BarModel]] = TTLCache(maxsize=512, default_ttl=45.0)
+_RAW_CACHE: TTLCache[tuple[str, str, str], list[BarModel]] = TTLCache(maxsize=512, default_ttl=12.0)
+_BOATS_CACHE: TTLCache[tuple[str, int], list[BarModel]] = TTLCache(maxsize=512, default_ttl=20.0)
 
 
 def to_robinhood_symbol(symbol: str) -> str:
@@ -222,6 +223,20 @@ def merge_bars_with_overnight(primary_bars: list[BarModel], overnight_bars: list
     by_ts: dict[int, BarModel] = {b.ts: b for b in overnight_bars}
     for bar in primary_bars:
         by_ts[bar.ts] = bar
+    return [by_ts[ts] for ts in sorted(by_ts)]
+
+
+def _merge_overnight_sources(boats_bars: list[BarModel], rh_bars: list[BarModel]) -> list[BarModel]:
+    """合并 BOATS 历史与 Robinhood 实时夜盘；若 BOATS 停更滞后，则用更新的 Robinhood 补齐尾部。"""
+    if not boats_bars:
+        return list(rh_bars)
+    if not rh_bars:
+        return list(boats_bars)
+    by_ts: dict[int, BarModel] = {b.ts: b for b in boats_bars}
+    boats_last_ts = boats_bars[-1].ts
+    for bar in rh_bars:
+        if bar.ts not in by_ts or bar.ts >= boats_last_ts - 120:
+            by_ts[bar.ts] = bar
     return [by_ts[ts] for ts in sorted(by_ts)]
 
 
@@ -393,10 +408,28 @@ async def fetch_symbol_overnight_bars(
         if boats_bars is None:
             fetched_boats = await fetch_boats_overnight_batch([sym], count=count, chunk_size=1, concurrency=1)
             boats_bars = fetched_boats.get(sym, [])
-        if boats_bars:
-            if interval == "1m":
-                return boats_bars
-            return aggregate_overnight_bars(boats_bars, 120 if interval == "2m" else 180)
+        now_ts = int(_time.time())
+        is_live_overnight = classify_us_equity_session(now_ts)[0] == "overnight"
+        is_stale = not boats_bars or (is_live_overnight and (now_ts - boats_bars[-1].ts) > 180)
+        rh_agg_bars: list[BarModel] = []
+        if is_stale:
+            rh_iv, rh_span, _, _ = spec
+            cache_key = (sym, rh_iv, rh_span)
+            raw_15s = _RAW_CACHE.get(cache_key)
+            if raw_15s is None:
+                fetched_rh = await fetch_overnight_batch_raw([sym], rh_interval=rh_iv, span=rh_span, chunk_size=1)
+                raw_15s = fetched_rh.get(sym, [])
+                _RAW_CACHE.set(cache_key, raw_15s)
+            if raw_15s:
+                bucket_sec = 60 if interval == "1m" else 120 if interval == "2m" else 180
+                rh_agg_bars = aggregate_overnight_bars(raw_15s, bucket_sec)
+        if boats_bars or rh_agg_bars:
+            boats_out = (
+                boats_bars
+                if interval == "1m"
+                else aggregate_overnight_bars(boats_bars, 120 if interval == "2m" else 180)
+            )
+            return _merge_overnight_sources(boats_out, rh_agg_bars)
 
     rh_interval, default_span, deep_span, agg_bucket_sec = spec
     span = deep_span if deep else default_span
@@ -439,7 +472,13 @@ async def fetch_watchlist_overnight_entries(
                 entries.append((sym, target_iv, bar))
 
     batch_jobs: list[tuple[list[str], str, str, list[tuple[str, int | None]]]] = []
-    missing_1m_syms = [s for s in us_syms if not boats_map.get(s)]
+    now_ts = int(_time.time())
+    is_live_overnight = classify_us_equity_session(now_ts)[0] == "overnight"
+    missing_1m_syms = [
+        s
+        for s in us_syms
+        if not boats_map.get(s) or (is_live_overnight and (now_ts - boats_map[s][-1].ts) > 300)
+    ]
     if missing_1m_syms:
         batch_jobs.append((missing_1m_syms, "15second", "hour", [("1m", 60), ("2m", 120), ("3m", 180)]))
 

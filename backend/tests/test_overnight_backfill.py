@@ -301,15 +301,20 @@ async def test_fetch_boats_overnight_batch_heartbeat_and_retry(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_fetch_symbol_overnight_bars_prefers_boats_and_fallbacks(monkeypatch):
+    import time as _t
     _BOATS_CACHE.clear()
     _RAW_CACHE.clear()
-    ts_night = int(datetime(2026, 12, 3, 20, 45, 0, tzinfo=ET).timestamp())
-    boats_bar = BarModel(ts=ts_night, open=44.0, high=44.5, low=43.8, close=44.2, volume=1000, session="overnight", trade_date="2026-12-04")
+    ts_night = (int(_t.time()) // 60) * 60
+    boats_bar = BarModel(ts=ts_night, open=44.0, high=44.5, low=43.8, close=44.2, volume=1000, session="overnight", trade_date="2026-12-07")
 
     async def _boats_ok(syms, **kwargs):
         return {syms[0]: [boats_bar]}
 
+    async def _rh_empty(syms, **kwargs):
+        return {}
+
     monkeypatch.setattr("app.providers.overnight.fetch_boats_overnight_batch", _boats_ok)
+    monkeypatch.setattr("app.providers.overnight.fetch_overnight_batch_raw", _rh_empty)
     res1 = await fetch_symbol_overnight_bars("SOXL", "1m")
     assert len(res1) == 1 and res1[0].close == 44.2
 
@@ -318,7 +323,7 @@ async def test_fetch_symbol_overnight_bars_prefers_boats_and_fallbacks(monkeypat
     async def _boats_empty(syms, **kwargs):
         return {}
 
-    rh_bar = BarModel(ts=ts_night + 60, open=45.0, high=45.2, low=44.9, close=45.1, volume=500, session="overnight", trade_date="2026-12-04")
+    rh_bar = BarModel(ts=ts_night + 60, open=45.0, high=45.2, low=44.9, close=45.1, volume=500, session="overnight", trade_date="2026-12-07")
 
     async def _rh_ok(syms, **kwargs):
         return {syms[0]: [rh_bar]}
@@ -327,6 +332,86 @@ async def test_fetch_symbol_overnight_bars_prefers_boats_and_fallbacks(monkeypat
     monkeypatch.setattr("app.providers.overnight.fetch_overnight_batch_raw", _rh_ok)
     res2 = await fetch_symbol_overnight_bars("SOXL", "1m")
     assert len(res2) == 1 and res2[0].close == 45.1
+
+
+@pytest.mark.asyncio
+async def test_fetch_symbol_overnight_bars_supplements_stale_boats_with_robinhood(monkeypatch):
+    _BOATS_CACHE.clear()
+    _RAW_CACHE.clear()
+    # 模拟美东周日 20:30 ET 夜盘实时交易中，但 BOATS 滞后卡在 2 天前
+    now_night = int(datetime(2026, 12, 6, 20, 30, 0, tzinfo=ET).timestamp())
+    stale_boats_ts = int(datetime(2026, 12, 4, 3, 55, 0, tzinfo=ET).timestamp())
+    stale_bar = BarModel(ts=stale_boats_ts, open=40.0, high=40.5, low=39.8, close=40.2, volume=900, session="overnight", trade_date="2026-12-04")
+    fresh_rh_bars = [
+        BarModel(ts=now_night - 60, open=38.0, high=38.1, low=37.9, close=38.05, volume=500, session="overnight", trade_date="2026-12-07"),
+        BarModel(ts=now_night - 45, open=38.05, high=38.2, low=38.0, close=38.15, volume=600, session="overnight", trade_date="2026-12-07"),
+    ]
+
+    async def _boats_stale(syms, **kwargs):
+        return {syms[0]: [stale_bar]}
+
+    async def _rh_fresh(syms, **kwargs):
+        return {syms[0]: fresh_rh_bars}
+
+    monkeypatch.setattr("app.providers.overnight.fetch_boats_overnight_batch", _boats_stale)
+    monkeypatch.setattr("app.providers.overnight.fetch_overnight_batch_raw", _rh_fresh)
+    monkeypatch.setattr("app.providers.overnight._time.time", lambda: float(now_night))
+
+    res = await fetch_symbol_overnight_bars("SOXL", "1m")
+    assert len(res) == 2
+    assert res[0].ts == stale_boats_ts
+    assert res[-1].ts == now_night - 60
+    assert res[-1].close == 38.15
+
+
+@pytest.mark.asyncio
+async def test_streamer_overnight_fallback_pushes_silent_us_equity(tmp_path, monkeypatch):
+    from app.models import QuoteModel
+    from app.services import streamer as st_mod
+    from app.services.streamer import QuoteStreamer
+
+    db_path = str(tmp_path / "ov_stream.db")
+    init_db(db_path)
+    store = BarStoreService(provider=_NoopProvider(), db_path=db_path)
+    qs = QuoteStreamer(provider=_NoopProvider(), bar_store=store, enable_yahoo_ws=True, db_path=db_path)
+
+    now_night = int(datetime(2026, 12, 6, 20, 35, 0, tzinfo=ET).timestamp())
+    monkeypatch.setattr(st_mod.time, "time", lambda: float(now_night))
+    monkeypatch.setattr(st_mod.settings, "openview_enable_overnight_backfill", True)
+
+    # 预先放入一个旧的 closed 报价与活跃订阅客户端
+    qs._latest_quotes.set("SOXL", QuoteModel(symbol="SOXL", price=36.10, prev_close=40.0, session="closed", session_label="休市", updated_at=now_night))
+    sent_payloads: list[dict] = []
+
+    class _FakeWS:
+        async def send_text(self, text: str):
+            sent_payloads.append(json.loads(text))
+
+    fake_ws = _FakeWS()
+    qs._clients[fake_ws] = {"symbols": {"SOXL"}, "active_panes": {("SOXL", "1m")}}
+    qs._symbol_clients["SOXL"] = {fake_ws}
+    qs._pair_clients[("SOXL", "1m")] = {fake_ws}
+
+    rh_15s = [
+        BarModel(ts=now_night - 15, open=38.00, high=38.10, low=37.95, close=38.08, volume=1200, session="overnight", trade_date="2026-12-07"),
+    ]
+
+    async def _fake_rh_batch(syms, **kwargs):
+        assert "SOXL" in syms
+        return {"SOXL": rh_15s}
+
+    monkeypatch.setattr(st_mod, "fetch_overnight_batch_raw", _fake_rh_batch)
+    await qs._poll_silent_overnight_symbols()
+
+    q_after = qs._latest_quotes.get("SOXL")
+    assert q_after is not None
+    assert q_after.price == 38.08
+    assert q_after.session == "overnight"
+    assert q_after.session_label == "夜盘"
+    b_after = qs._latest_bars.get(("SOXL", "1m"))
+    assert b_after is not None and b_after.close == 38.08
+    assert any(p.get("type") == "quote" and p["data"]["price"] == 38.08 for p in sent_payloads)
+    assert any(p.get("type") == "bar" and p["symbol"] == "SOXL" and p["bar"]["close"] == 38.08 for p in sent_payloads)
 
 
 @pytest.mark.asyncio

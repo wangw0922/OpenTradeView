@@ -79,7 +79,7 @@ export function BottomStatusBar() {
 
         <div className="flex items-center gap-3">
           <div className="hidden md:flex items-center gap-2">
-            {[["bg-[#6366f1]/45", "夜盘 21-04"], ["bg-[#f59e0b]/40", "盘前 04-09:30"], ["bg-[#8b5cf6]/40", "盘后 16-20"]].map(([c, l]) => (
+            {[["bg-[#6366f1]/45", "夜盘 20-04"], ["bg-[#f59e0b]/40", "盘前 04-09:30"], ["bg-[#8b5cf6]/40", "盘后 16-20"]].map(([c, l]) => (
               <span key={l} className="inline-flex items-center gap-1"><span className={`w-2 h-2 rounded-xs ${c}`} /> {l}</span>
             ))}
           </div>
