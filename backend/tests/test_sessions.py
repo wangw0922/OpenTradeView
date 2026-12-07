@@ -21,9 +21,9 @@ def test_detect_market_type():
 
 
 def test_us_equity_23_5_overnight_and_trade_date_winter_est():
-    # 2026-12-06 是周日（冬令时 EST），21:00 ET 开夜盘，trade_date 应归属周一 2026-12-07
-    assert classify_us_equity_session(_ts_et(2026, 12, 6, 20, 59)) == ("closed", "2026-12-06")
-    assert classify_us_equity_session(_ts_et(2026, 12, 6, 21, 0)) == ("overnight", "2026-12-07")
+    # 2026-12-06 是周日（冬令时 EST），20:00 ET 开夜盘，trade_date 应归属周一 2026-12-07
+    assert classify_us_equity_session(_ts_et(2026, 12, 6, 19, 59)) == ("closed", "2026-12-06")
+    assert classify_us_equity_session(_ts_et(2026, 12, 6, 20, 0)) == ("overnight", "2026-12-07")
     assert classify_us_equity_session(_ts_et(2026, 12, 6, 23, 30)) == ("overnight", "2026-12-07")
 
     # 周一 00:00-04:00 ET 仍为夜盘且归属周一 2026-12-07
@@ -31,10 +31,9 @@ def test_us_equity_23_5_overnight_and_trade_date_winter_est():
     assert classify_us_equity_session(_ts_et(2026, 12, 7, 4, 0)) == ("pre", "2026-12-07")
     assert classify_us_equity_session(_ts_et(2026, 12, 7, 9, 30)) == ("regular", "2026-12-07")
     assert classify_us_equity_session(_ts_et(2026, 12, 7, 16, 0)) == ("post", "2026-12-07")
-    # 周一 20:00-21:00 ET 为每日维护窗口
-    assert classify_us_equity_session(_ts_et(2026, 12, 7, 20, 0)) == ("maintenance", "2026-12-07")
-    assert classify_us_equity_session(_ts_et(2026, 12, 7, 20, 59)) == ("maintenance", "2026-12-07")
-    # 周一 21:00 ET 开周二夜盘
+    # 周一 20:00 ET 直接衔接周二夜盘（24/5 无缝夜盘）
+    assert classify_us_equity_session(_ts_et(2026, 12, 7, 19, 59)) == ("post", "2026-12-07")
+    assert classify_us_equity_session(_ts_et(2026, 12, 7, 20, 0)) == ("overnight", "2026-12-08")
     assert classify_us_equity_session(_ts_et(2026, 12, 7, 21, 0)) == ("overnight", "2026-12-08")
 
 
@@ -46,7 +45,7 @@ def test_us_equity_weekend_close_and_summer_edt():
 
     # 夏令时 EDT（2026-07-08 周三）校验 ZoneInfo 自动切换
     assert classify_us_equity_session(_ts_et(2026, 7, 8, 9, 30)) == ("regular", "2026-07-08")
-    assert classify_us_equity_session(_ts_et(2026, 7, 8, 21, 5)) == ("overnight", "2026-07-09")
+    assert classify_us_equity_session(_ts_et(2026, 7, 8, 20, 5)) == ("overnight", "2026-07-09")
 
 
 def test_non_equity_sessions():

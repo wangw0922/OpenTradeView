@@ -66,12 +66,10 @@ def classify_us_equity_session(ts_utc: int) -> tuple[SessionType, str]:
     if weekday == 5:
         return "closed", date_str
     if weekday == 6:
-        return ("overnight", next_date_str) if t >= time(21, 0) else ("closed", date_str)
+        return ("overnight", next_date_str) if t >= time(20, 0) else ("closed", date_str)
     if weekday == 4 and t >= time(20, 0):
         return "closed", date_str
-    if weekday in (0, 1, 2, 3) and time(20, 0) <= t < time(21, 0):
-        return "maintenance", date_str
-    if weekday in (0, 1, 2, 3) and t >= time(21, 0):
+    if weekday in (0, 1, 2, 3) and t >= time(20, 0):
         return "overnight", next_date_str
     if t < time(4, 0):
         return "overnight", date_str

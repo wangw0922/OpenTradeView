@@ -11,15 +11,17 @@ from typing import Any
 
 from fastapi import WebSocket
 
+from app.config import settings
 from app.core.cache import TTLCache
 from app.core.timeframes import INTRADAY_INTERVAL_SECONDS
 from app.db import get_db
 from app.models import BarModel, QuoteModel
 from app.providers.base import MarketDataProvider
+from app.providers.overnight import aggregate_overnight_bars, fetch_overnight_batch_raw
 from app.services.bar_store import BarStoreService
 from app.services.okx_live import OkxLiveClient, normalize_okx_ticker
 from app.services.yahoo_live import YahooLiveClient, normalize_yahoo_tick
-from app.sessions import classify_bar_session, is_crypto_symbol
+from app.sessions import classify_bar_session, classify_us_equity_session, get_current_market_status, is_crypto_symbol, is_us_equity_symbol
 
 logger = logging.getLogger("openview.streamer")
 LIVE_RECORD_INTERVALS: tuple[str, ...] = ("1m", "2m", "3m", "5m", "10m", "15m", "30m", "1h")
@@ -108,6 +110,7 @@ class QuoteStreamer:
         self._pending_persist: dict[tuple[str, str, int], BarModel] = {}
         self._last_day_volume: dict[str, tuple[str, float]] = {}
         self._last_sent_at: dict[str, float] = {}
+        self._last_ws_tick_at: dict[str, float] = {}
         self._dirty_symbols: set[str] = set()
         self._loop_task = self._yahoo_task = self._okx_task = self._flush_task = self._persist_task = None
         self._warmup_tasks: set[asyncio.Task[None]] = set()
@@ -365,6 +368,7 @@ class QuoteStreamer:
             return
         quote, tick_ts, day_volume = normalized
         sym = quote.symbol
+        self._last_ws_tick_at[sym] = time.monotonic()
         volume_delta = 0.0
         if day_volume is not None:
             _, trade_date = classify_bar_session(sym, tick_ts, interval="1m")
@@ -475,8 +479,83 @@ class QuoteStreamer:
         if self._clients and self._symbol_clients:
             await self._fetch_and_broadcast(list(self._symbol_clients.keys())[:20], list(self._pair_clients.keys())[:6], refresh_bars=True)
 
+    async def _poll_silent_overnight_symbols(self) -> None:
+        """在美股夜盘期间，为 Yahoo WS 未推流的美股标的（如杠杆 ETF）提供 Robinhood 15s 实时兜底推送。"""
+        if not self.enable_yahoo_ws or not settings.openview_enable_overnight_backfill or not self._clients:
+            return
+        now_sec = int(time.time())
+        if classify_us_equity_session(now_sec)[0] != "overnight":
+            return
+        now_mono = time.monotonic()
+        active_us = sorted({sym for sym, _iv in list(self._pair_clients.keys()) if is_us_equity_symbol(sym)})
+        silent_syms = [s for s in active_us if (now_mono - self._last_ws_tick_at.get(s, 0.0)) >= 12.0][:8]
+        if not silent_syms:
+            return
+        try:
+            raw_map = await fetch_overnight_batch_raw(silent_syms, rh_interval="15second", span="hour", chunk_size=8)
+        except Exception as exc:
+            logger.debug("夜盘静默标的兜底拉取失败: %s", exc)
+            return
+
+        persist_entries: list[tuple[str, str, BarModel]] = []
+        for sym, raw_15s in raw_map.items():
+            if not raw_15s:
+                continue
+            latest = raw_15s[-1]
+            if now_sec - latest.ts > 600:
+                continue
+            prev_q = self._latest_quotes.get(sym)
+            prev_close = float(prev_q.prev_close) if (prev_q and prev_q.prev_close and prev_q.prev_close > 0) else None
+            change = (latest.close - prev_close) if prev_close else None
+            change_pct = ((change / prev_close) * 100.0) if (change is not None and prev_close) else None
+            status = get_current_market_status(sym, now_ts=latest.ts)
+            quote = QuoteModel(
+                symbol=sym,
+                name=(prev_q.name if prev_q and prev_q.name else sym),
+                price=latest.close,
+                prev_close=prev_close,
+                change=change,
+                change_percent=change_pct,
+                market_type=status["market_type"],
+                session=status["session"],
+                session_label=status["session_label"],
+                currency=(prev_q.currency if prev_q and prev_q.currency else "USD"),
+                updated_at=latest.ts,
+            )
+            self._latest_quotes.set(sym, quote)
+
+            bars_to_send: dict[tuple[str, str], BarModel] = {}
+            target_ivs = {p_iv for p_sym, p_iv in list(self._pair_clients.keys()) if p_sym == sym} | {"1m"}
+            for p_iv in sorted(target_ivs):
+                step = INTRADAY_INTERVAL_SECONDS.get(p_iv)
+                if step is None:
+                    continue
+                offset = 0
+                if step >= 3600:
+                    cached_seed = self._latest_bars.get((sym, p_iv))
+                    if cached_seed and cached_seed.ts % 3600 == 1800:
+                        offset = 1800
+                agg_bars = aggregate_overnight_bars(raw_15s, step, offset=offset)
+                if not agg_bars:
+                    continue
+                for ab in agg_bars:
+                    persist_entries.append((sym, p_iv, ab))
+                newest_bar = agg_bars[-1]
+                self._latest_bars.set((sym, p_iv), newest_bar)
+                self._missing_bar_pairs.delete((sym, p_iv))
+                if (sym, p_iv) in self._pair_clients:
+                    bars_to_send[(sym, p_iv)] = newest_bar
+
+            await self._broadcast_symbol_update(sym, quote=quote, bars_to_send=bars_to_send)
+
+        if persist_entries:
+            try:
+                await asyncio.to_thread(self.bar_store.save_overnight_bars_batch, persist_entries)
+            except Exception as exc:
+                logger.debug("夜盘实时兜底柱落库跳过: %s", exc)
+
     async def _run_loop(self) -> None:
-        last_bar_sync = last_wl_reload = 0.0
+        last_bar_sync = last_wl_reload = last_overnight_fb = 0.0
         while not self._stop_event.is_set():
             try:
                 now = time.monotonic()
@@ -492,6 +571,9 @@ class QuoteStreamer:
                         if (now - last_bar_sync) >= self.bar_sync_interval_sec:
                             await self._sync_bars_once()
                             last_bar_sync = time.monotonic()
+                        if (now - last_overnight_fb) >= 10.0:
+                            await self._poll_silent_overnight_symbols()
+                            last_overnight_fb = time.monotonic()
                         wait_timeout = min(self.poll_interval_sec, 2)
                     else:
                         wait_timeout = 1
