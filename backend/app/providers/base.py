@@ -24,6 +24,19 @@ class MarketDataProvider(ABC):
     async def fetch_bars_deep_history(self, symbol: str, interval: str) -> list[BarModel]:
         return await self.fetch_bars(symbol, interval, period=None)
 
+    async def fetch_bars_range(
+        self,
+        symbol: str,
+        interval: str,
+        start_ts: int,
+        end_ts: int,
+        *,
+        max_pages: int = 35,
+    ) -> list[BarModel]:
+        """按起止 Unix 秒级时间戳拉取历史 K 线区间（默认基于最近数据裁剪）。"""
+        bars = await self.fetch_bars(symbol, interval, period=None)
+        return [b for b in bars if start_ts <= b.ts <= end_ts]
+
     @abstractmethod
     async def fetch_quote(self, symbol: str) -> QuoteModel:
         """拉取单标的最新报价快照。"""

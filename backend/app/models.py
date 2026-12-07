@@ -1,7 +1,7 @@
 """Pydantic 数据模型定义（基于继承与共享类型收口重复字段）。"""
 
 from typing import Annotated, Any, Literal
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 INTERVAL_REGEX = "^(1m|2m|3m|5m|10m|15m|30m|1h|2h|4h|6h|12h|1d|1wk|1mo)$"
 SymbolStr = Annotated[str, Field(min_length=1, max_length=32)]
@@ -352,6 +352,7 @@ QuantEnv = Literal["simulated", "live"]
 QuantStrategyType = Literal["trend_breakout", "spot_grid", "momentum_rotation"]
 QuantInstrumentMode = Literal["spot", "swap"]
 QuantLeverageMode = Literal["volatility_target", "signal_strength", "fixed"]
+QuantExecutionMode = Literal["taker_market", "maker_limit"]
 QuantBotStatus = Literal["running", "paused", "halted", "error"]
 
 
@@ -525,7 +526,21 @@ class QuantBacktestRequest(BaseModel):
     max_drawdown_pct: float = Field(default=15.0, ge=2.0, le=90.0)
     fee_rate: float = Field(default=0.001, ge=0.0, le=0.02)
     slippage_bps: float = Field(default=2.0, ge=0.0, le=100.0)
+    execution_mode: QuantExecutionMode = "taker_market"
+    maker_fee_rate: float = Field(default=0.0002, ge=0.0, le=0.01)
+    include_funding: bool = True
+    default_funding_rate_8h: float = Field(default=0.0001, ge=-0.02, le=0.02)
+    regime_filter: bool = True
+    use_local_only: bool = False
+    start_time: int | None = Field(default=None, ge=0)
+    end_time: int | None = Field(default=None, ge=0)
     params: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _validate_time_range(self) -> "QuantBacktestRequest":
+        if self.start_time is not None and self.end_time is not None and self.end_time <= self.start_time:
+            raise ValueError("回测结束时间必须晚于开始时间")
+        return self
 
 
 class QuantBacktestTradeModel(BaseModel):
@@ -539,6 +554,7 @@ class QuantBacktestTradeModel(BaseModel):
     entry_price: float
     exit_price: float
     fee_usdt: float
+    funding_usdt: float = 0.0
     pnl_usdt: float
     return_pct: float
     reason: str = ""
@@ -549,10 +565,94 @@ class QuantBacktestResponse(BaseModel):
     symbols: list[str]
     interval: str
     budget_usdt: float
+    start_time: int | None = None
+    end_time: int | None = None
+    bar_count: int = 0
+    execution_mode: QuantExecutionMode = "taker_market"
+    total_fee_usdt: float = 0.0
+    total_funding_usdt: float = 0.0
+    regime_skips: int = 0
     metrics: BacktestMetricsModel
     trades: list[QuantBacktestTradeModel]
     equity_curve: list[BacktestEquityPointModel]
     warnings: list[str] = Field(default_factory=list)
+
+
+class QuantWalkForwardRequest(QuantBacktestRequest):
+    folds: int = Field(default=4, ge=2, le=8)
+    train_ratio: float = Field(default=0.7, ge=0.5, le=0.85)
+
+
+class QuantWalkForwardFoldModel(BaseModel):
+    fold_index: int
+    train_start: int
+    train_end: int
+    test_start: int
+    test_end: int
+    best_params: dict[str, Any] = Field(default_factory=dict)
+    in_sample_return_pct: float = 0.0
+    out_sample_return_pct: float = 0.0
+    out_sample_max_dd_pct: float = 0.0
+    out_sample_win_rate_pct: float = 0.0
+    out_sample_trades: int = 0
+    out_sample_funding_usdt: float = 0.0
+
+
+class QuantWalkForwardResponse(BaseModel):
+    strategy_type: QuantStrategyType
+    symbols: list[str]
+    interval: str
+    budget_usdt: float
+    start_time: int | None = None
+    end_time: int | None = None
+    bar_count: int = 0
+    folds: list[QuantWalkForwardFoldModel]
+    oos_metrics: BacktestMetricsModel
+    oos_equity_curve: list[BacktestEquityPointModel]
+    avg_in_sample_return_pct: float = 0.0
+    avg_out_sample_return_pct: float = 0.0
+    wfe_ratio: float = 0.0
+    overfit_risk: Literal["low", "medium", "high"] = "medium"
+    summary: str = ""
+    warnings: list[str] = Field(default_factory=list)
+
+
+class QuantHistorySyncRequest(BaseModel):
+    symbols: list[SymbolStr] = Field(..., min_length=1, max_length=12)
+    interval: IntervalStr = "5m"
+    start_time: int = Field(..., ge=0)
+    end_time: int | None = Field(default=None, ge=0)
+    include_funding: bool = True
+
+
+class QuantHistoryCoverageModel(BaseModel):
+    symbol: str
+    interval: str
+    min_ts: int | None = None
+    max_ts: int | None = None
+    bar_count: int = 0
+    funding_count: int = 0
+    earliest_exchange_ts: int | None = None
+
+
+class QuantHistorySyncStatusModel(BaseModel):
+    job_id: str = ""
+    status: Literal["idle", "running", "completed", "cancelled", "error"] = "idle"
+    symbols: list[str] = Field(default_factory=list)
+    interval: str = "5m"
+    target_start_ts: int | None = None
+    target_end_ts: int | None = None
+    current_symbol: str = ""
+    fetched_bars: int = 0
+    fetched_funding: int = 0
+    pages_done: int = 0
+    estimated_total_pages: int = 0
+    progress_pct: float = 0.0
+    message: str = ""
+    error: str = ""
+    started_at: int = 0
+    updated_at: int = 0
+    coverage: list[QuantHistoryCoverageModel] = Field(default_factory=list)
 
 
 class QuantDashboardSnapshotModel(BaseModel):

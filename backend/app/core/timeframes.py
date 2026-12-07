@@ -24,10 +24,10 @@ INTERVAL_SPECS: dict[str, IntervalSpec] = {
     "1m": IntervalSpec(20, 180, "7d", "5d", 60, align_step=60),
     "2m": IntervalSpec(30, 180, "60d", "5d", 120, align_step=120),
     "3m": IntervalSpec(30, 180, "7d", "5d", 180, resample_source="1m", resample_sec=180),
-    "5m": IntervalSpec(30, 730, "60d", "5d", 300, align_step=300),
-    "10m": IntervalSpec(45, 730, "60d", "5d", 600, resample_source="5m", resample_sec=600),
-    "15m": IntervalSpec(60, 730, "60d", "5d", 900, align_step=900),
-    "30m": IntervalSpec(120, 730, "60d", "5d", 1800, align_step=1800),
+    "5m": IntervalSpec(30, None, "60d", "5d", 300, align_step=300),
+    "10m": IntervalSpec(45, None, "60d", "5d", 600, resample_source="5m", resample_sec=600),
+    "15m": IntervalSpec(60, None, "60d", "5d", 900, align_step=900),
+    "30m": IntervalSpec(120, None, "60d", "5d", 1800, align_step=1800),
     "1h": IntervalSpec(180, None, "730d", "1mo", 3600),
     "2h": IntervalSpec(240, None, "730d", "1mo", 7200, resample_source="1h", resample_sec=7200),
     "4h": IntervalSpec(300, None, "730d", "1mo", 14400, resample_source="1h", resample_sec=14400),
@@ -50,6 +50,14 @@ RESAMPLE_SPEC: dict[str, tuple[str, int]] = {
     if v.resample_source and v.resample_sec
 }
 VALID_INTERVAL_PATTERN = "^(1m|2m|3m|5m|10m|15m|30m|1h|2h|4h|6h|12h|1d|1wk|1mo)$"
+
+
+def interval_to_seconds(interval: str) -> int:
+    """将 K 线周期字符串换算为单根周期秒数。"""
+    if interval in INTRADAY_INTERVAL_SECONDS:
+        return INTRADAY_INTERVAL_SECONDS[interval]
+    extra = {"1d": 86400, "1wk": 604800, "1mo": 2592000}
+    return extra.get(interval, 900)
 
 CATEGORY_BY_MARKET: dict[str, str] = {
     "us_equity": "美股/ETF",

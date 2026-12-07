@@ -19,7 +19,7 @@ DEFAULT_WATCHLIST: list[tuple[str, str, str]] = [tuple(x) for x in _DEFAULTS["de
 DEFAULT_INDICATOR_TEMPLATES: list[tuple[str, str, str]] = [
     tuple(x) for x in _DEFAULTS["default_indicator_templates"]
 ]
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 _MISALIGNED_PREDICATE = (
     "((interval='1m' AND ts%60!=0) OR (interval='2m' AND ts%120!=0) "
@@ -169,6 +169,12 @@ CREATE TABLE IF NOT EXISTS quant_equity_points (
     realized_pnl_usdt REAL NOT NULL DEFAULT 0.0,
     unrealized_pnl_usdt REAL NOT NULL DEFAULT 0.0,
     PRIMARY KEY (bot_id, ts)
+);
+CREATE TABLE IF NOT EXISTS quant_funding_rates (
+    symbol TEXT NOT NULL,
+    ts INTEGER NOT NULL,
+    funding_rate REAL NOT NULL,
+    PRIMARY KEY (symbol, ts)
 );
 """
 

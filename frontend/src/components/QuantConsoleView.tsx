@@ -1,5 +1,5 @@
 import {
-  Activity, AlertTriangle, ArrowLeft, Bot, CheckCircle2, Coins, ExternalLink, FlaskConical,
+  Activity, AlertTriangle, ArrowLeft, Bot, CheckCircle2, Coins, Database, ExternalLink, FlaskConical,
   KeyRound, Lock, OctagonAlert, Pause, Play, RefreshCw, ShieldAlert, ShieldCheck,
   Sparkles, Trash2, TrendingUp, Unlock, Wallet, Wrench, X,
 } from "lucide-react";
@@ -15,10 +15,13 @@ import type {
   QuantDashboardSnapshot,
   QuantEnv,
   QuantEquityPoint,
+  QuantExecutionMode,
+  QuantHistorySyncStatus,
   QuantInstrumentMode,
   QuantInstrumentRule,
   QuantLeverageMode,
   QuantStrategyType,
+  QuantWalkForwardResponse,
   ScriptTradeMarker,
 } from "../types/market";
 import { formatPrice, formatUnixTime } from "../utils/time";
@@ -74,6 +77,39 @@ const ACTION_LABEL: Record<string, string> = {
   open_short: "开空",
   close: "平仓/卖出",
   update_sl: "移止损",
+};
+
+type BacktestDatePreset = "7d" | "30d" | "90d" | "1y" | "3y" | "10y" | "custom";
+
+function toLocalDateInputValue(date: Date): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  const d = String(date.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+function shiftDaysDateInput(daysBack: number): string {
+  const dt = new Date();
+  dt.setDate(dt.getDate() - daysBack);
+  return toLocalDateInputValue(dt);
+}
+
+const INTERVAL_SEC_MAP: Record<string, number> = {
+  "1m": 60,
+  "2m": 120,
+  "3m": 180,
+  "5m": 300,
+  "10m": 600,
+  "15m": 900,
+  "30m": 1800,
+  "1h": 3600,
+  "2h": 7200,
+  "4h": 14400,
+  "6h": 21600,
+  "12h": 43200,
+  "1d": 86400,
+  "1wk": 604800,
+  "1mo": 2592000,
 };
 
 function MiniEquitySparkline({ points, base }: { points: Array<QuantEquityPoint | BacktestEquityPoint>; base: number }) {
@@ -142,6 +178,16 @@ export function QuantConsoleView() {
   const [instLoading, setInstLoading] = useState(false);
   const [backtestRes, setBacktestRes] = useState<QuantBacktestResponse | null>(null);
   const [backtestLoading, setBacktestLoading] = useState(false);
+  const [wfRes, setWfRes] = useState<QuantWalkForwardResponse | null>(null);
+  const [wfLoading, setWfLoading] = useState(false);
+  const [backtestPreset, setBacktestPreset] = useState<BacktestDatePreset>("30d");
+  const [backtestStartDate, setBacktestStartDate] = useState(() => shiftDaysDateInput(30));
+  const [backtestEndDate, setBacktestEndDate] = useState(() => toLocalDateInputValue(new Date()));
+  const [executionMode, setExecutionMode] = useState<QuantExecutionMode>("taker_market");
+  const [includeFunding, setIncludeFunding] = useState(true);
+  const [regimeFilter, setRegimeFilter] = useState(true);
+  const [historyStatus, setHistoryStatus] = useState<QuantHistorySyncStatus | null>(null);
+  const [historySyncBusy, setHistorySyncBusy] = useState(false);
 
   // 密钥与飞书/电报设置表单
   const [simKey, setSimKey] = useState({ apiKey: "", secretKey: "", passphrase: "" });
@@ -201,6 +247,29 @@ export function QuantConsoleView() {
     if (tab === "workshop") void loadInstruments(botEnv);
   }, [tab, botEnv, loadInstruments]);
 
+  const loadHistoryStatus = useCallback(async (syms: string[], iv: string) => {
+    if (!syms.length) return;
+    try {
+      const st = await api.getQuantHistoryStatus(syms, iv);
+      setHistoryStatus(st);
+    } catch {
+      // 忽略临时查询失败
+    }
+  }, []);
+
+  useEffect(() => {
+    if (tab !== "workshop") return;
+    void loadHistoryStatus(selectedSymbols, interval);
+  }, [tab, selectedSymbols, interval, loadHistoryStatus]);
+
+  useEffect(() => {
+    if (tab !== "workshop" || historyStatus?.status !== "running") return;
+    const timer = window.setInterval(() => {
+      void loadHistoryStatus(selectedSymbols, interval);
+    }, 1500);
+    return () => window.clearInterval(timer);
+  }, [tab, historyStatus?.status, selectedSymbols, interval, loadHistoryStatus]);
+
   const cfg = snapshot?.global_config;
   const creds = snapshot?.credentials;
   const baskets = snapshot?.baskets ?? [];
@@ -227,6 +296,29 @@ export function QuantConsoleView() {
     return instruments.filter((it) => (instMode === "swap" ? it.inst_type === "SWAP" : it.inst_type === "SPOT"));
   }, [instruments, instMode]);
 
+  const estimatedBacktestBars = useMemo(() => {
+    if (!backtestStartDate || !backtestEndDate) return 0;
+    const startMs = new Date(`${backtestStartDate}T00:00:00`).getTime();
+    const endMs = Math.min(Date.now(), new Date(`${backtestEndDate}T23:59:59`).getTime());
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) return 0;
+    const stepSec = INTERVAL_SEC_MAP[interval] ?? 900;
+    return Math.max(1, Math.round((endMs - startMs) / 1000 / stepSec));
+  }, [backtestStartDate, backtestEndDate, interval]);
+
+  const handleSelectBacktestPreset = (preset: Exclude<BacktestDatePreset, "custom">) => {
+    const daysMap: Record<Exclude<BacktestDatePreset, "custom">, number> = {
+      "7d": 7,
+      "30d": 30,
+      "90d": 90,
+      "1y": 365,
+      "3y": 1095,
+      "10y": 3650,
+    };
+    setBacktestPreset(preset);
+    setBacktestStartDate(shiftDaysDateInput(daysMap[preset]));
+    setBacktestEndDate(toLocalDateInputValue(new Date()));
+  };
+
   const applyBasket = (bid: string, targetMode: QuantInstrumentMode = instMode) => {
     setBasketId(bid);
     const b = baskets.find((x) => x.id === bid);
@@ -239,12 +331,14 @@ export function QuantConsoleView() {
     setInstMode(card.defaultMode);
     setInterval(card.defaultInterval);
     setBotName(`10美金-${card.title.slice(0, 4)}`);
+    setExecutionMode(card.id === "spot_grid" ? "maker_limit" : "taker_market");
     if (card.id === "spot_grid") {
       setSelectedSymbols(card.defaultMode === "spot" ? ["SOL-USDT"] : ["SOL-USDT-SWAP"]);
     } else {
       applyBasket(basketId, card.defaultMode);
     }
     setBacktestRes(null);
+    setWfRes(null);
   };
 
   const toggleSymbol = (instId: string) => {
@@ -272,15 +366,73 @@ export function QuantConsoleView() {
   };
 
   const buildParamsPayload = (): Record<string, unknown> => {
-    if (strategyType !== "spot_grid") return {};
+    const base: Record<string, unknown> = {
+      execution_mode: executionMode,
+      regime_filter: regimeFilter,
+      include_funding: includeFunding,
+    };
+    if (strategyType !== "spot_grid") return base;
     return {
+      ...base,
       grid_count: Math.max(3, Math.min(30, Number(gridCount) || 8)),
       ...(Number(gridLower) > 0 ? { lower_price: Number(gridLower) } : {}),
       ...(Number(gridUpper) > 0 ? { upper_price: Number(gridUpper) } : {}),
     };
   };
 
+  const resolveBacktestTimestamps = (): { startSec: number; endSec: number } | null => {
+    if (!backtestStartDate || !backtestEndDate) {
+      setErrMsg("请选择回测开始和结束日期");
+      return null;
+    }
+    const startSec = Math.floor(new Date(`${backtestStartDate}T00:00:00`).getTime() / 1000);
+    const rawEndSec = Math.floor(new Date(`${backtestEndDate}T23:59:59`).getTime() / 1000);
+    const endSec = Math.min(Math.floor(Date.now() / 1000), rawEndSec);
+    if (!Number.isFinite(startSec) || !Number.isFinite(endSec) || endSec <= startSec) {
+      setErrMsg("回测结束日期必须晚于开始日期");
+      return null;
+    }
+    return { startSec, endSec };
+  };
+
+  const handleSyncHistory = async () => {
+    const range = resolveBacktestTimestamps();
+    if (!range) return;
+    setHistorySyncBusy(true);
+    setErrMsg(null);
+    try {
+      const st = await api.syncQuantHistory({
+        symbols: selectedSymbols,
+        interval,
+        start_time: range.startSec,
+        end_time: range.endSec,
+        include_funding: includeFunding,
+      });
+      setHistoryStatus(st);
+      showToast("已启动后台历史 K 线断点续传同步，可观察下方实时进度");
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : "启动历史数据同步失败");
+    } finally {
+      setHistorySyncBusy(false);
+    }
+  };
+
+  const handleCancelHistorySync = async () => {
+    setHistorySyncBusy(true);
+    try {
+      const st = await api.cancelQuantHistorySync();
+      setHistoryStatus(st);
+      showToast("已停止同步，已拉取的 K 线已保存在本地库");
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : "取消同步失败");
+    } finally {
+      setHistorySyncBusy(false);
+    }
+  };
+
   const handleRunBacktest = async () => {
+    const range = resolveBacktestTimestamps();
+    if (!range) return;
     setBacktestLoading(true);
     setErrMsg(null);
     try {
@@ -295,6 +447,11 @@ export function QuantConsoleView() {
         risk_per_trade_pct: Math.max(0.5, Number(riskPerTradePct) || 3),
         max_daily_loss_pct: Math.max(1, Number(maxDailyLossPct) || 8),
         max_drawdown_pct: Math.max(2, Number(maxDrawdownPct) || 15),
+        execution_mode: executionMode,
+        include_funding: includeFunding,
+        regime_filter: regimeFilter,
+        start_time: range.startSec,
+        end_time: range.endSec,
         params: buildParamsPayload(),
       });
       setBacktestRes(res);
@@ -302,6 +459,40 @@ export function QuantConsoleView() {
       setErrMsg(err instanceof Error ? err.message : "回测执行失败");
     } finally {
       setBacktestLoading(false);
+    }
+  };
+
+  const handleRunWalkForward = async () => {
+    const range = resolveBacktestTimestamps();
+    if (!range) return;
+    setWfLoading(true);
+    setErrMsg(null);
+    try {
+      const res = await api.runQuantWalkForward({
+        strategy_type: strategyType,
+        instrument_mode: instMode,
+        symbols: selectedSymbols,
+        interval,
+        budget_usdt: Math.max(1, Number(budgetUsdt) || 10),
+        leverage_mode: leverageMode,
+        max_leverage: instMode === "spot" ? 1 : maxLeverage,
+        risk_per_trade_pct: Math.max(0.5, Number(riskPerTradePct) || 3),
+        max_daily_loss_pct: Math.max(1, Number(maxDailyLossPct) || 8),
+        max_drawdown_pct: Math.max(2, Number(maxDrawdownPct) || 15),
+        execution_mode: executionMode,
+        include_funding: includeFunding,
+        regime_filter: regimeFilter,
+        start_time: range.startSec,
+        end_time: range.endSec,
+        folds: 4,
+        train_ratio: 0.7,
+        params: buildParamsPayload(),
+      });
+      setWfRes(res);
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : "样本外滚动验证失败");
+    } finally {
+      setWfLoading(false);
     }
   };
 
@@ -1001,12 +1192,176 @@ export function QuantConsoleView() {
                   风控保护说明：{instMode === "swap" ? "永续合约触及亏损红线将立即自动全平并停机防爆仓。" : "无杠杆现货触及亏损红线将只停新买单、保留已有现货绝不割地板价。"}
                 </div>
 
+                {/* 专业量化执行与风控选项 */}
+                <div className="rounded-lg border border-[var(--tv-border)] bg-[var(--tv-bg)]/60 p-3 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-semibold">专业机构级增强选项（回测/实盘同步生效）</span>
+                    <div className="flex items-center gap-1 p-0.5 rounded bg-[var(--tv-panel)] border border-[var(--tv-border)] text-[10px]">
+                      <button
+                        type="button"
+                        onClick={() => setExecutionMode("maker_limit")}
+                        className={`px-2 py-0.5 rounded cursor-pointer ${executionMode === "maker_limit" ? "bg-[#26a69a] text-white font-semibold" : "text-[var(--tv-text-muted)]"}`}
+                      >
+                        Maker 限价 (0.02%低费)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setExecutionMode("taker_market")}
+                        className={`px-2 py-0.5 rounded cursor-pointer ${executionMode === "taker_market" ? "bg-[var(--tv-accent)] text-white font-semibold" : "text-[var(--tv-text-muted)]"}`}
+                      >
+                        Taker 市价成交
+                      </button>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-4 text-[11px]">
+                    <label className="flex items-center gap-1.5 cursor-pointer">
+                      <input type="checkbox" checked={includeFunding} onChange={(e) => setIncludeFunding(e.target.checked)} />
+                      <span>永续 8h 资金费率模拟</span>
+                    </label>
+                    <label className="flex items-center gap-1.5 cursor-pointer">
+                      <input type="checkbox" checked={regimeFilter} onChange={(e) => setRegimeFilter(e.target.checked)} />
+                      <span>行情状态机防单边保护 (ADX+EMA)</span>
+                    </label>
+                  </div>
+                </div>
+
+                {/* 回测时间段与海量本地历史仓设置 */}
+                <div className="rounded-lg border border-[var(--tv-border)] bg-[var(--tv-bg)]/60 p-3 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-semibold">回测时间段（支持 5m 周期 1年~10年本地仓）</span>
+                    <div className="flex flex-wrap items-center gap-1">
+                      {([
+                        { id: "7d", label: "近 7 天" },
+                        { id: "30d", label: "近 30 天" },
+                        { id: "90d", label: "近 90 天" },
+                        { id: "1y", label: "近 1 年" },
+                        { id: "3y", label: "近 3 年" },
+                        { id: "10y", label: "近 10 年" },
+                      ] as const).map((item) => (
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() => handleSelectBacktestPreset(item.id)}
+                          className={`px-2 py-0.5 rounded text-[10px] border cursor-pointer transition ${
+                            backtestPreset === item.id
+                              ? "border-[var(--tv-accent)] bg-[#2962ff]/15 text-[var(--tv-accent)] font-semibold"
+                              : "border-[var(--tv-border)] text-[var(--tv-text-muted)] hover:text-[var(--tv-text)]"
+                          }`}
+                        >
+                          {item.label}
+                        </button>
+                      ))}
+                      <button
+                        type="button"
+                        onClick={() => setBacktestPreset("custom")}
+                        className={`px-2 py-0.5 rounded text-[10px] border cursor-pointer transition ${
+                          backtestPreset === "custom"
+                            ? "border-[var(--tv-accent)] bg-[#2962ff]/15 text-[var(--tv-accent)] font-semibold"
+                            : "border-[var(--tv-border)] text-[var(--tv-text-muted)] hover:text-[var(--tv-text)]"
+                        }`}
+                      >
+                        自定义
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="text-[10px] text-[var(--tv-text-muted)]">开始日期</label>
+                      <input
+                        type="date"
+                        max={toLocalDateInputValue(new Date())}
+                        value={backtestStartDate}
+                        onChange={(e) => {
+                          setBacktestStartDate(e.target.value);
+                          setBacktestPreset("custom");
+                        }}
+                        className="mt-0.5 w-full px-2 py-1 rounded bg-[var(--tv-panel)] border border-[var(--tv-border)] font-mono text-[11px] outline-none focus:border-[var(--tv-accent)]"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[10px] text-[var(--tv-text-muted)]">结束日期</label>
+                      <input
+                        type="date"
+                        max={toLocalDateInputValue(new Date())}
+                        value={backtestEndDate}
+                        onChange={(e) => {
+                          setBacktestEndDate(e.target.value);
+                          setBacktestPreset("custom");
+                        }}
+                        className="mt-0.5 w-full px-2 py-1 rounded bg-[var(--tv-panel)] border border-[var(--tv-border)] font-mono text-[11px] outline-none focus:border-[var(--tv-accent)]"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-[var(--tv-text-muted)]">
+                    <span>
+                      预计约 <strong className="font-mono text-[var(--tv-text)]">{estimatedBacktestBars.toLocaleString("zh-CN")}</strong> 根 {interval} K线
+                      {estimatedBacktestBars > 3500 ? " · 超 3500 根需先同步入本地仓" : " · 可直接秒拉回测"}
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      {historyStatus?.status === "running" ? (
+                        <button
+                          type="button"
+                          disabled={historySyncBusy}
+                          onClick={() => void handleCancelHistorySync()}
+                          className="px-2 py-1 rounded border border-[#f59e0b]/50 text-[#f59e0b] hover:bg-[#f59e0b]/10 cursor-pointer"
+                        >
+                          暂停同步 (断点续传)
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={historySyncBusy}
+                          onClick={() => void handleSyncHistory()}
+                          className="flex items-center gap-1 px-2 py-1 rounded bg-[var(--tv-panel)] border border-[var(--tv-border)] hover:border-[var(--tv-accent)] text-[var(--tv-text)] cursor-pointer"
+                        >
+                          <Database className="w-3 h-3 text-[var(--tv-accent)]" />
+                          <span>后台同步所选区间数据</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {historyStatus && (historyStatus.status === "running" || historyStatus.message || historyStatus.coverage.length > 0) && (
+                    <div className="rounded bg-[var(--tv-panel)]/80 border border-[var(--tv-border)]/70 p-2 space-y-1.5 text-[10px]">
+                      {historyStatus.status === "running" && (
+                        <div className="space-y-1">
+                          <div className="flex justify-between text-[var(--tv-accent)] font-medium">
+                            <span>{historyStatus.message || "正在同步历史数据..."}</span>
+                            <span className="font-mono">{historyStatus.progress_pct.toFixed(1)}%</span>
+                          </div>
+                          <div className="w-full h-1.5 rounded bg-[var(--tv-bg)] overflow-hidden">
+                            <div className="h-full bg-[var(--tv-accent)] transition-all" style={{ width: `${Math.min(100, historyStatus.progress_pct)}%` }} />
+                          </div>
+                        </div>
+                      )}
+                      {historyStatus.status !== "running" && historyStatus.message && (
+                        <div className={historyStatus.status === "error" ? "text-[#ef5350]" : "text-[#26a69a]"}>
+                          {historyStatus.message}
+                        </div>
+                      )}
+                      {historyStatus.coverage.length > 0 && (
+                        <div className="flex flex-wrap gap-x-3 gap-y-1 text-[var(--tv-text-muted)]">
+                          {historyStatus.coverage.slice(0, 4).map((cov) => (
+                            <span key={cov.symbol} className="font-mono">
+                              {cov.symbol}: <strong className="text-[var(--tv-text)]">{cov.bar_count.toLocaleString("zh-CN")}</strong> 根
+                              {cov.min_ts && cov.max_ts ? ` (${formatUnixTime(cov.min_ts, timezone).split(" ")[0]}~${formatUnixTime(cov.max_ts, timezone).split(" ")[0]})` : " (未同步)"}
+                              {cov.funding_count > 0 ? ` · 费率${cov.funding_count}条` : ""}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                   <label className="flex items-center gap-1.5 text-[11px] cursor-pointer">
                     <input type="checkbox" checked={autoStartOnCreate} onChange={(e) => setAutoStartOnCreate(e.target.checked)} />
                     <span>创建后立即启动运行</span>
                   </label>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
                       disabled={backtestLoading}
@@ -1014,7 +1369,17 @@ export function QuantConsoleView() {
                       className="flex items-center gap-1.5 px-3 py-2 rounded-lg border border-[var(--tv-accent)] text-[var(--tv-accent)] hover:bg-[#2962ff]/10 font-medium cursor-pointer disabled:opacity-50"
                     >
                       <FlaskConical className="w-3.5 h-3.5" />
-                      <span>{backtestLoading ? "正在跑历史 K 线..." : `先用 ${budgetUsdt || 10} 美金回测`}</span>
+                      <span>{backtestLoading ? "正在极速计算..." : `先用 ${budgetUsdt || 10} 美金回测`}</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={wfLoading}
+                      onClick={() => void handleRunWalkForward()}
+                      className="flex items-center gap-1.5 px-3 py-2 rounded-lg border border-[#26a69a] text-[#26a69a] hover:bg-[#26a69a]/10 font-medium cursor-pointer disabled:opacity-50"
+                      title="自动切分多折样本内寻优+样本外盲测，检测策略是否过拟合"
+                    >
+                      <ShieldCheck className="w-3.5 h-3.5" />
+                      <span>{wfLoading ? "滚动验证中..." : "样本外防过拟合验证"}</span>
                     </button>
                     <button
                       type="button"
@@ -1096,12 +1461,93 @@ export function QuantConsoleView() {
               </div>
             </div>
 
+            {/* 样本外滚动验证报告面板 */}
+            {wfRes && (
+              <div className="rounded-xl border border-[#26a69a]/40 bg-[var(--tv-panel)] p-4 space-y-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="font-bold text-sm flex items-center gap-2">
+                      <span>Walk-Forward 样本外滚动防过拟合报告 · {STRATEGY_LABEL[wfRes.strategy_type]}</span>
+                      <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${
+                        wfRes.overfit_risk === "low"
+                          ? "bg-[#26a69a]/20 text-[#26a69a]"
+                          : wfRes.overfit_risk === "medium"
+                            ? "bg-[#f59e0b]/20 text-[#f59e0b]"
+                            : "bg-[#ef5350]/20 text-[#ef5350]"
+                      }`}>
+                        过拟合风险：{wfRes.overfit_risk === "low" ? "低（稳健）" : wfRes.overfit_risk === "medium" ? "中（需观察）" : "高（谨慎）"}
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-[var(--tv-text-muted)] mt-0.5">{wfRes.summary}</div>
+                  </div>
+                  <div className="text-[11px] font-mono text-[var(--tv-text-muted)]">
+                    共 {(wfRes.bar_count ?? 0).toLocaleString("zh-CN")} 根 {wfRes.interval} · {wfRes.folds.length} 折盲测
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                  {[
+                    { k: "样本外复利总收益", v: `${wfRes.oos_metrics.total_return_pct >= 0 ? "+" : ""}${wfRes.oos_metrics.total_return_pct.toFixed(2)}%`, cls: wfRes.oos_metrics.total_return_pct >= 0 ? "text-[#26a69a]" : "text-[#ef5350]" },
+                    { k: "样本外平均收益", v: `${wfRes.avg_out_sample_return_pct >= 0 ? "+" : ""}${wfRes.avg_out_sample_return_pct.toFixed(2)}%`, cls: "" },
+                    { k: "样本内平均收益", v: `${wfRes.avg_in_sample_return_pct >= 0 ? "+" : ""}${wfRes.avg_in_sample_return_pct.toFixed(2)}%`, cls: "" },
+                    { k: "WFE 效率比", v: wfRes.wfe_ratio.toFixed(2), cls: wfRes.wfe_ratio >= 0.5 ? "text-[#26a69a]" : "text-[#f59e0b]" },
+                    { k: "样本外最大回撤", v: `-${wfRes.oos_metrics.max_drawdown_pct.toFixed(2)}%`, cls: "text-[#ef5350]" },
+                  ].map((item) => (
+                    <div key={item.k} className="p-2 rounded-lg bg-[var(--tv-bg)] border border-[var(--tv-border)]">
+                      <div className="text-[10px] text-[var(--tv-text-muted)]">{item.k}</div>
+                      <div className={`text-sm font-mono font-bold mt-0.5 ${item.cls}`}>{item.v}</div>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="rounded-lg bg-[var(--tv-bg)] border border-[var(--tv-border)] p-2">
+                  <MiniEquitySparkline points={wfRes.oos_equity_curve} base={wfRes.budget_usdt} />
+                </div>
+
+                <div className="overflow-x-auto border border-[var(--tv-border)] rounded-lg">
+                  <table className="w-full text-left border-collapse text-[11px]">
+                    <thead className="bg-[var(--tv-bg)] text-[var(--tv-text-muted)]">
+                      <tr>
+                        <th className="p-2">折数</th>
+                        <th className="p-2">样本内训练区间</th>
+                        <th className="p-2">样本外盲测区间</th>
+                        <th className="p-2">样本内最优参数</th>
+                        <th className="p-2">样本内收益</th>
+                        <th className="p-2">样本外收益</th>
+                        <th className="p-2">样本外回撤 / 笔数</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {wfRes.folds.map((f) => (
+                        <tr key={f.fold_index} className="border-t border-[var(--tv-border)]/60">
+                          <td className="p-2 font-mono font-semibold">第 {f.fold_index} 折</td>
+                          <td className="p-2 font-mono text-[var(--tv-text-muted)]">{formatUnixTime(f.train_start, timezone).split(" ")[0]} ~ {formatUnixTime(f.train_end, timezone).split(" ")[0]}</td>
+                          <td className="p-2 font-mono text-[var(--tv-text-muted)]">{formatUnixTime(f.test_start, timezone).split(" ")[0]} ~ {formatUnixTime(f.test_end, timezone).split(" ")[0]}</td>
+                          <td className="p-2 font-mono text-[10px] text-[var(--tv-text-muted)] max-w-xs truncate">{JSON.stringify(f.best_params)}</td>
+                          <td className={`p-2 font-mono ${f.in_sample_return_pct >= 0 ? "text-[#26a69a]" : "text-[#ef5350]"}`}>{f.in_sample_return_pct >= 0 ? "+" : ""}{f.in_sample_return_pct.toFixed(2)}%</td>
+                          <td className={`p-2 font-mono font-semibold ${f.out_sample_return_pct >= 0 ? "text-[#26a69a]" : "text-[#ef5350]"}`}>{f.out_sample_return_pct >= 0 ? "+" : ""}{f.out_sample_return_pct.toFixed(2)}%</td>
+                          <td className="p-2 font-mono">-{f.out_sample_max_dd_pct.toFixed(2)}% / {f.out_sample_trades} 笔</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+
             {/* 回测结果面板 */}
             {backtestRes && (
               <div className="rounded-xl border border-[var(--tv-border)] bg-[var(--tv-panel)] p-4 space-y-3 text-xs">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="font-bold text-sm">
-                    真实历史 K 线回测成绩单 · {STRATEGY_LABEL[backtestRes.strategy_type]}（初始本金 {backtestRes.budget_usdt} USDT · 含真实手续费与滑点）
+                  <div>
+                    <div className="font-bold text-sm">
+                      真实历史 K 线回测成绩单 · {STRATEGY_LABEL[backtestRes.strategy_type]}（初始本金 {backtestRes.budget_usdt} USDT · 含真实手续费与滑点）
+                    </div>
+                    {backtestRes.start_time && backtestRes.end_time && (
+                      <div className="text-[11px] text-[var(--tv-text-muted)] mt-0.5">
+                        实际回测区间：{formatUnixTime(backtestRes.start_time, timezone)} ~ {formatUnixTime(backtestRes.end_time, timezone)} · 共 {(backtestRes.bar_count ?? 0).toLocaleString("zh-CN")} 根 {backtestRes.interval} K线
+                      </div>
+                    )}
                   </div>
                   <button
                     type="button"
@@ -1121,7 +1567,7 @@ export function QuantConsoleView() {
                   </div>
                 )}
 
-                <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2">
+                <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-2">
                   {[
                     { k: "总收益率", v: `${backtestRes.metrics.total_return_pct >= 0 ? "+" : ""}${backtestRes.metrics.total_return_pct.toFixed(2)}%`, cls: backtestRes.metrics.total_return_pct >= 0 ? "text-[#26a69a]" : "text-[#ef5350]" },
                     { k: "期末净值", v: `${backtestRes.metrics.final_equity.toFixed(2)} U`, cls: "text-[var(--tv-accent)]" },
@@ -1131,6 +1577,10 @@ export function QuantConsoleView() {
                     { k: "夏普比率", v: backtestRes.metrics.sharpe_ratio.toFixed(2), cls: "" },
                     { k: "年化参考", v: `${backtestRes.metrics.annual_return_pct.toFixed(1)}%`, cls: "" },
                     { k: "成交笔数", v: String(backtestRes.metrics.total_trades), cls: "" },
+                    { k: "撮合模式", v: backtestRes.execution_mode === "maker_limit" ? "Maker 限价" : "Taker 市价", cls: "" },
+                    { k: "累计手续费", v: `-${(backtestRes.total_fee_usdt ?? 0).toFixed(4)} U`, cls: "text-[#f59e0b]" },
+                    { k: "8h资金费率净值", v: `${(backtestRes.total_funding_usdt ?? 0) >= 0 ? "+" : ""}${(backtestRes.total_funding_usdt ?? 0).toFixed(4)} U`, cls: (backtestRes.total_funding_usdt ?? 0) >= 0 ? "text-[#26a69a]" : "text-[#ef5350]" },
+                    { k: "状态机拦截", v: `${backtestRes.regime_skips ?? 0} 次`, cls: "" },
                   ].map((item) => (
                     <div key={item.k} className="p-2 rounded-lg bg-[var(--tv-bg)] border border-[var(--tv-border)]">
                       <div className="text-[10px] text-[var(--tv-text-muted)]">{item.k}</div>
@@ -1149,10 +1599,12 @@ export function QuantConsoleView() {
                       <thead className="bg-[var(--tv-bg)] text-[var(--tv-text-muted)] sticky top-0">
                         <tr>
                           <th className="p-2">标的</th>
+                          <th className="p-2">平仓时间</th>
                           <th className="p-2">方向/杠杆</th>
                           <th className="p-2">开仓价</th>
                           <th className="p-2">平仓价</th>
                           <th className="p-2">手续费</th>
+                          <th className="p-2">资金费率</th>
                           <th className="p-2">净盈亏</th>
                           <th className="p-2">平仓原因</th>
                         </tr>
@@ -1161,10 +1613,14 @@ export function QuantConsoleView() {
                         {backtestRes.trades.slice(-20).reverse().map((tr, i) => (
                           <tr key={i} className="border-t border-[var(--tv-border)]/60">
                             <td className="p-2 font-mono font-medium">{tr.symbol}</td>
+                            <td className="p-2 font-mono text-[var(--tv-text-muted)] whitespace-nowrap">{formatUnixTime(tr.exit_time, timezone)}</td>
                             <td className={`p-2 ${tr.side === "long" ? "text-[#26a69a]" : "text-[#ef5350]"}`}>{tr.side === "long" ? "做多" : "做空"} {tr.leverage}x</td>
                             <td className="p-2 font-mono">{formatPrice(tr.entry_price)}</td>
                             <td className="p-2 font-mono">{formatPrice(tr.exit_price)}</td>
                             <td className="p-2 font-mono text-[var(--tv-text-muted)]">{tr.fee_usdt.toFixed(4)}</td>
+                            <td className={`p-2 font-mono ${(tr.funding_usdt ?? 0) >= 0 ? "text-[#26a69a]" : "text-[#ef5350]"}`}>
+                              {(tr.funding_usdt ?? 0) >= 0 ? "+" : ""}{(tr.funding_usdt ?? 0).toFixed(4)}
+                            </td>
                             <td className={`p-2 font-mono font-medium ${tr.pnl_usdt >= 0 ? "text-[#26a69a]" : "text-[#ef5350]"}`}>
                               {tr.pnl_usdt >= 0 ? "+" : ""}{tr.pnl_usdt.toFixed(3)} ({tr.return_pct >= 0 ? "+" : ""}{tr.return_pct.toFixed(1)}%)
                             </td>

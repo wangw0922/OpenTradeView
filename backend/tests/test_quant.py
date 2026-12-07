@@ -706,3 +706,426 @@ async def test_quant_telegram_config_test_and_dual_channel_dispatch(tmp_path: Pa
         r_clear = client.patch("/api/quant/config", json={"telegram_bot_token": ""})
         assert r_clear.status_code == 200
         assert r_clear.json()["has_telegram_token"] is False
+
+
+@pytest.mark.asyncio
+async def test_okx_fetch_bars_range_pagination_and_stop(monkeypatch):
+    from app.providers.okx import OkxProvider
+
+    prov = OkxProvider(base_url="https://mock.okx")
+    now_ts = int(time.time())
+    step = 900
+    base_ts = (now_ts // step) * step
+    # 生成 8 根测试 K 线（倒序，符合 OKX 接口格式 [ts_ms, o, h, l, c, vol, volCcy]）
+    all_rows = [
+        [str((base_ts - i * step) * 1000), "100", "102", "99", str(100 + i), "500", "500"]
+        for i in range(12)
+    ]
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    async def _fake_get_data(path: str, params: dict[str, Any], *, timeout: float = 10.0):
+        calls.append((path, dict(params)))
+        if path == "/api/v5/market/candles":
+            return all_rows[:3]
+        after_ms = int(params["after"])
+        older = [r for r in all_rows if int(r[0]) < after_ms]
+        return older[:3]
+
+    monkeypatch.setattr(prov, "_get_data", _fake_get_data)
+    start_ts = base_ts - 7 * step
+    end_ts = base_ts - 1 * step
+    bars = await prov.fetch_bars_range("NVDA-USDT-SWAP", "15m", start_ts, end_ts, max_pages=10)
+
+    assert len(bars) == 7
+    assert bars[0].ts == start_ts
+    assert bars[-1].ts == end_ts
+    assert [c[0] for c in calls].count("/api/v5/market/history-candles") == 2
+
+
+@pytest.mark.asyncio
+async def test_bar_store_get_bars_in_range_caches_and_reuses_sqlite(tmp_path: Path):
+    from app.db import init_db
+    from app.services.bar_store import BarStoreService
+
+    now_ts = int(time.time())
+    step = 900
+    aligned_end = (now_ts // step) * step - step
+    eval_start = aligned_end - 30 * step
+    warmup_start = eval_start - 60 * step
+    total_bars = [
+        BarModel(
+            ts=warmup_start + i * step,
+            open=100.0 + i * 0.1,
+            high=101.0 + i * 0.1,
+            low=99.0 + i * 0.1,
+            close=100.5 + i * 0.1,
+            volume=1000.0,
+            session="24x7",
+            trade_date="2026-12-06",
+        )
+        for i in range(95)
+    ]
+
+    class _RangeProvider(MarketDataProvider):
+        def __init__(self) -> None:
+            self.range_calls = 0
+
+        async def fetch_bars(self, symbol: str, interval: str, period: str | None = None) -> list[BarModel]:
+            return total_bars
+
+        async def fetch_bars_range(self, symbol: str, interval: str, start_ts: int, end_ts: int, *, max_pages: int = 35) -> list[BarModel]:
+            self.range_calls += 1
+            return [b for b in total_bars if start_ts <= b.ts <= end_ts]
+
+        async def fetch_quote(self, symbol: str) -> QuoteModel:
+            return QuoteModel(symbol=symbol, price=105.0)
+
+        async def search_symbols(self, query: str) -> list[SearchResultModel]:
+            return []
+
+        async def fetch_summary(self, symbol: str) -> dict[str, Any]:
+            return {}
+
+    db_file = str(tmp_path / "range_cache.db")
+    init_db(db_file)
+    prov = _RangeProvider()
+    bs = BarStoreService(prov, db_path=db_file)
+
+    first = await bs.get_bars_in_range("NVDA-USDT-SWAP", "15m", eval_start, aligned_end, warmup_bars=60)
+    assert prov.range_calls == 1
+    assert len(first) >= 85
+    assert first[0].ts <= eval_start
+
+    # 同时间段第二次查询应直接命中本地 SQLite 缓存，0 次外部请求
+    second = await bs.get_bars_in_range("NVDA-USDT-SWAP", "15m", eval_start, aligned_end, warmup_bars=60)
+    assert prov.range_calls == 1
+    assert len(second) == len(first)
+
+
+def test_run_quant_backtest_with_time_range_and_warmup():
+    prices = [100.0 + (0.8 if i % 2 == 0 else -0.8) for i in range(30)] + [102.0 + i * 0.7 for i in range(45)]
+    step = 900
+    start_all = 1_760_000_000
+    bars = _make_bars(prices, start_ts=start_all, step_sec=step, volatility=0.005)
+    eval_start = start_all + 28 * step
+    eval_end = start_all + 68 * step
+
+    bt_trend = run_quant_backtest(
+        QuantBacktestRequest(
+            strategy_type="trend_breakout",
+            instrument_mode="swap",
+            symbols=["NVDA-USDT-SWAP"],
+            interval="15m",
+            budget_usdt=10.0,
+            start_time=eval_start,
+            end_time=eval_end,
+        ),
+        {"NVDA-USDT-SWAP": bars},
+        {"NVDA-USDT-SWAP": QuantInstrumentRuleModel(inst_id="NVDA-USDT-SWAP", inst_type="SWAP", min_sz=0.01, lot_sz=0.01, max_lever=50, last_price=130.0)},
+    )
+    assert bt_trend.start_time == eval_start
+    assert bt_trend.end_time == eval_end
+    assert bt_trend.bar_count == 41
+    assert all(p.time >= eval_start and p.time <= eval_end for p in bt_trend.equity_curve)
+    assert all(t.entry_time >= eval_start and t.exit_time <= eval_end for t in bt_trend.trades)
+
+    osc_prices = [60.0 + 4.0 * math.sin(i / 2.2) for i in range(80)]
+    osc_bars = _make_bars(osc_prices, start_ts=start_all, step_sec=step, volatility=0.012)
+    bt_grid = run_quant_backtest(
+        QuantBacktestRequest(
+            strategy_type="spot_grid",
+            instrument_mode="spot",
+            symbols=["SOL-USDT"],
+            interval="15m",
+            budget_usdt=10.0,
+            start_time=eval_start,
+            end_time=eval_end,
+            params={"grid_count": 5},
+        ),
+        {"SOL-USDT": osc_bars},
+        {"SOL-USDT": QuantInstrumentRuleModel(inst_id="SOL-USDT", inst_type="SPOT", min_sz=0.01, lot_sz=0.01, max_lever=1, last_price=60.0)},
+    )
+    assert bt_grid.start_time == eval_start
+    assert bt_grid.end_time == eval_end
+    assert bt_grid.bar_count == 41
+
+
+def test_rest_backtest_custom_time_range_and_validation(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(settings, "openview_access_password", "")
+    now_ts = int(time.time())
+    step = 3600
+    aligned_end = (now_ts // step) * step - step
+
+    class _RecentProvider(_DummyQuantMarketProvider):
+        async def fetch_bars_range(self, symbol: str, interval: str, start_ts: int, end_ts: int, *, max_pages: int = 35) -> list[BarModel]:
+            prices = [110.0 + 0.3 * i + 2.0 * math.sin(i / 4.0) for i in range(180)]
+            bars = _make_bars(prices, start_ts=aligned_end - 179 * step, step_sec=step, volatility=0.008)
+            return [b for b in bars if start_ts <= b.ts <= end_ts]
+
+    app = create_app(db_path=str(tmp_path / "bt_range_api.db"), provider=_RecentProvider(), enable_background_tasks=False)
+    eval_start = aligned_end - 90 * step
+    with TestClient(app) as client:
+        r_ok = client.post("/api/quant/backtest", json={
+            "strategy_type": "trend_breakout",
+            "instrument_mode": "swap",
+            "symbols": ["NVDA-USDT-SWAP"],
+            "interval": "1h",
+            "budget_usdt": 10.0,
+            "start_time": eval_start,
+            "end_time": aligned_end,
+        })
+        assert r_ok.status_code == 200
+        body = r_ok.json()
+        assert body["start_time"] == eval_start
+        assert body["end_time"] == aligned_end
+        assert body["bar_count"] == 91
+
+        r_bad = client.post("/api/quant/backtest", json={
+            "strategy_type": "trend_breakout",
+            "instrument_mode": "swap",
+            "symbols": ["NVDA-USDT-SWAP"],
+            "interval": "1h",
+            "budget_usdt": 10.0,
+            "start_time": aligned_end,
+            "end_time": eval_start,
+        })
+        assert r_bad.status_code in (400, 422)
+
+
+def test_fast_backtest_1_year_5m_performance():
+    import numpy as np
+    from app.services.quant_strategies import run_quant_backtest_arrays
+
+    n = 105_120  # 365 * 288 根 5 分钟 K 线（完整 1 年）
+    step = 300
+    t0 = 1_700_000_000
+    ts = np.arange(t0, t0 + n * step, step, dtype=np.int64)
+    idx = np.arange(n, dtype=np.float64)
+    close = 50000.0 + 3000.0 * np.sin(idx / 300.0) + 0.08 * idx
+    high = close * 1.0025
+    low = close * 0.9975
+    open_arr = np.roll(close, 1)
+    open_arr[0] = close[0]
+    vol = np.full(n, 1500.0, dtype=np.float64)
+
+    arrs = {
+        "BTC-USDT-SWAP": {
+            "ts": ts,
+            "open": open_arr,
+            "high": high,
+            "low": low,
+            "close": close,
+            "volume": vol,
+        }
+    }
+    req = QuantBacktestRequest(
+        strategy_type="trend_breakout",
+        instrument_mode="swap",
+        symbols=["BTC-USDT-SWAP"],
+        interval="5m",
+        budget_usdt=100.0,
+        start_time=int(ts[0]),
+        end_time=int(ts[-1]),
+        include_funding=True,
+        regime_filter=True,
+    )
+    rules = {
+        "BTC-USDT-SWAP": QuantInstrumentRuleModel(
+            inst_id="BTC-USDT-SWAP", inst_type="SWAP", min_sz=0.01, lot_sz=0.01, ct_val=0.01, max_lever=50, last_price=55000.0
+        )
+    }
+    started = time.perf_counter()
+    res = run_quant_backtest_arrays(req, arrs, rules_by_symbol=rules)
+    elapsed = time.perf_counter() - started
+
+    assert res.bar_count == n
+    assert elapsed < 5.0, f"1 年 5m 105,120 根回测耗时 {elapsed:.2f}s 超过 5s 目标"
+
+
+def test_maker_vs_taker_grid_fees():
+    osc = [60.0 + 5.0 * math.sin(i / 2.2) for i in range(120)]
+    bars = _make_bars(osc, volatility=0.018)
+    rule = {"SOL-USDT": QuantInstrumentRuleModel(inst_id="SOL-USDT", inst_type="SPOT", min_sz=0.01, lot_sz=0.01, max_lever=1, last_price=60.0)}
+
+    res_maker = run_quant_backtest(
+        QuantBacktestRequest(
+            strategy_type="spot_grid", instrument_mode="spot", symbols=["SOL-USDT"], interval="15m",
+            budget_usdt=50.0, execution_mode="maker_limit", maker_fee_rate=0.0002,
+            regime_filter=False, params={"lower_price": 55.0, "upper_price": 65.0, "grid_count": 5},
+        ),
+        {"SOL-USDT": bars}, rule,
+    )
+    res_taker = run_quant_backtest(
+        QuantBacktestRequest(
+            strategy_type="spot_grid", instrument_mode="spot", symbols=["SOL-USDT"], interval="15m",
+            budget_usdt=50.0, execution_mode="taker_market", fee_rate=0.001, slippage_bps=2.0,
+            regime_filter=False, params={"lower_price": 55.0, "upper_price": 65.0, "grid_count": 5},
+        ),
+        {"SOL-USDT": bars}, rule,
+    )
+    assert res_maker.execution_mode == "maker_limit"
+    assert res_maker.metrics.total_trades >= 1
+    assert res_taker.metrics.total_trades >= 1
+    assert res_maker.total_fee_usdt < res_taker.total_fee_usdt
+
+
+def test_swap_8h_funding_rate_settlement():
+    # 从整 8 小时节点前开始构造稳步单边上涨行情，跨越多段 28800s 结算节点
+    step = 3600
+    t0 = 1_760_000_000 - (1_760_000_000 % 28800) - 20 * step
+    prices_up = [100.0 + (0.6 if i % 2 == 0 else -0.6) for i in range(25)] + [101.2, 102.5, 104.0] + [105.0 + i * 0.9 for i in range(48)]
+    bars_up = _make_bars(prices_up, start_ts=t0, step_sec=step, volatility=0.004)
+    funding_map = {
+        "NVDA-USDT-SWAP": {
+            (b.ts - (b.ts % 28800)): 0.0025
+            for b in bars_up
+            if b.ts % 28800 == 0
+        }
+    }
+    rule = {"NVDA-USDT-SWAP": QuantInstrumentRuleModel(inst_id="NVDA-USDT-SWAP", inst_type="SWAP", min_sz=0.01, lot_sz=0.01, max_lever=20, last_price=120.0)}
+
+    res_long = run_quant_backtest(
+        QuantBacktestRequest(
+            strategy_type="trend_breakout", instrument_mode="swap", symbols=["NVDA-USDT-SWAP"], interval="1h",
+            budget_usdt=50.0, include_funding=True, regime_filter=False, max_daily_loss_pct=50.0, max_drawdown_pct=50.0,
+        ),
+        {"NVDA-USDT-SWAP": bars_up}, rule, funding_by_symbol=funding_map,
+    )
+    assert res_long.total_funding_usdt < 0.0
+    assert any(t.funding_usdt < 0.0 for t in res_long.trades)
+
+    # 反向暴跌空头持仓应收到正资金费率
+    prices_down = [200.0 + (0.6 if i % 2 == 0 else -0.6) for i in range(25)] + [198.5, 197.0, 195.0] + [194.0 - i * 1.1 for i in range(48)]
+    bars_down = _make_bars(prices_down, start_ts=t0, step_sec=step, volatility=0.004)
+    funding_down = {
+        "NVDA-USDT-SWAP": {
+            (b.ts - (b.ts % 28800)): 0.0025
+            for b in bars_down
+            if b.ts % 28800 == 0
+        }
+    }
+    res_short = run_quant_backtest(
+        QuantBacktestRequest(
+            strategy_type="trend_breakout", instrument_mode="swap", symbols=["NVDA-USDT-SWAP"], interval="1h",
+            budget_usdt=50.0, include_funding=True, regime_filter=False, max_daily_loss_pct=50.0, max_drawdown_pct=50.0,
+        ),
+        {"NVDA-USDT-SWAP": bars_down}, rule, funding_by_symbol=funding_down,
+    )
+    assert res_short.total_funding_usdt > 0.0
+
+
+def test_regime_filter_protects_grid_in_downtrend():
+    # 先在 90~100 震荡预热，随后持续单边下跌穿过多个网格买点
+    prices = [95.0 + 3.0 * math.sin(i / 2.5) for i in range(40)] + [94.0 - i * 1.1 for i in range(45)]
+    bars = _make_bars(prices, volatility=0.008)
+    rule = {"SOL-USDT": QuantInstrumentRuleModel(inst_id="SOL-USDT", inst_type="SPOT", min_sz=0.01, lot_sz=0.01, max_lever=1, last_price=60.0)}
+
+    res_protected = run_quant_backtest(
+        QuantBacktestRequest(
+            strategy_type="spot_grid", instrument_mode="spot", symbols=["SOL-USDT"], interval="15m",
+            budget_usdt=100.0, regime_filter=True, max_daily_loss_pct=80.0, max_drawdown_pct=90.0,
+            params={"lower_price": 50.0, "upper_price": 100.0, "grid_count": 10},
+        ),
+        {"SOL-USDT": bars}, rule,
+    )
+    assert res_protected.regime_skips > 0
+
+
+def test_walk_forward_rest_endpoint(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(settings, "openview_access_password", "")
+    now_ts = int(time.time())
+    step = 3600
+    aligned_end = (now_ts // step) * step - step
+
+    class _WfProvider(_DummyQuantMarketProvider):
+        async def fetch_bars_range(self, symbol: str, interval: str, start_ts: int, end_ts: int, *, max_pages: int = 35) -> list[BarModel]:
+            prices = [100.0 + 0.25 * i + 4.0 * math.sin(i / 5.0) for i in range(360)]
+            bars = _make_bars(prices, start_ts=aligned_end - 359 * step, step_sec=step, volatility=0.008)
+            return [b for b in bars if start_ts <= b.ts <= end_ts]
+
+    app = create_app(db_path=str(tmp_path / "wf_api.db"), provider=_WfProvider(), enable_background_tasks=False)
+    eval_start = aligned_end - 260 * step
+    with TestClient(app) as client:
+        r_wf = client.post("/api/quant/backtest/walk-forward", json={
+            "strategy_type": "trend_breakout",
+            "instrument_mode": "swap",
+            "symbols": ["NVDA-USDT-SWAP"],
+            "interval": "1h",
+            "budget_usdt": 50.0,
+            "start_time": eval_start,
+            "end_time": aligned_end,
+            "folds": 4,
+            "train_ratio": 0.7,
+            "regime_filter": False,
+        })
+        assert r_wf.status_code == 200
+        body = r_wf.json()
+        assert len(body["folds"]) == 4
+        assert body["overfit_risk"] in ("low", "medium", "high")
+        assert len(body["oos_equity_curve"]) >= 4
+        assert body["summary"] != ""
+
+
+@pytest.mark.asyncio
+async def test_history_sync_service_resumable_and_coverage(tmp_path: Path, monkeypatch):
+    from app.db import init_db
+    from app.models import QuantHistorySyncRequest
+    from app.services.bar_store import BarStoreService
+    from app.services.okx_trader import OkxTrader
+    from app.services.quant_history import QuantHistorySyncService
+
+    db_file = str(tmp_path / "hist_sync.db")
+    init_db(db_file)
+
+    now_ts = int(time.time())
+    step = 300
+    aligned_end = (now_ts // step) * step - step
+    start_ts = aligned_end - 49 * step
+    sample_bars = _make_bars([100.0 + i * 0.2 for i in range(50)], start_ts=start_ts, step_sec=step)
+
+    class _SyncProvider(MarketDataProvider):
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def fetch_bars(self, symbol: str, interval: str, period: str | None = None) -> list[BarModel]:
+            return sample_bars
+
+        async def fetch_bars_range(self, symbol: str, interval: str, s: int, e: int, *, max_pages: int = 35) -> list[BarModel]:
+            self.calls += 1
+            return [b for b in sample_bars if s <= b.ts <= e]
+
+        async def fetch_quote(self, symbol: str) -> QuoteModel:
+            return QuoteModel(symbol=symbol, price=105.0)
+
+        async def search_symbols(self, query: str) -> list[SearchResultModel]:
+            return []
+
+        async def fetch_summary(self, symbol: str) -> dict[str, Any]:
+            return {}
+
+    prov = _SyncProvider()
+    bs = BarStoreService(prov, db_path=db_file)
+    trader = OkxTrader(base_url="https://mock.okx")
+
+    async def _fake_funding(env, inst_id, s, e, *, max_pages=40):
+        return [(start_ts - (start_ts % 28800) + 28800, 0.00015)]
+
+    monkeypatch.setattr(trader, "fetch_funding_rate_history", _fake_funding)
+
+    svc = QuantHistorySyncService(bar_store=bs, trader=trader, db_path=db_file)
+    req = QuantHistorySyncRequest(symbols=["BTC-USDT-SWAP"], interval="5m", start_time=start_ts, end_time=aligned_end, include_funding=True)
+    svc.start_sync(req, ["BTC-USDT-SWAP"])
+    if svc._task:
+        await svc._task
+
+    st = svc.get_status(["BTC-USDT-SWAP"], "5m")
+    assert st.status == "completed"
+    assert prov.calls == 1
+    assert st.coverage[0].bar_count == 50
+    assert st.coverage[0].funding_count == 1
+
+    # 同时间段再次发起同步，覆盖校验后不应再请求 fetch_bars_range（断点续传零冗余拉取）
+    svc.start_sync(req, ["BTC-USDT-SWAP"])
+    if svc._task:
+        await svc._task
+    assert prov.calls == 1

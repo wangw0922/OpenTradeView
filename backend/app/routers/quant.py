@@ -18,7 +18,11 @@ from app.models import (
     QuantEnv,
     QuantGlobalConfigModel,
     QuantGlobalConfigPatchRequest,
+    QuantHistorySyncRequest,
+    QuantHistorySyncStatusModel,
     QuantInstrumentRuleModel,
+    QuantWalkForwardRequest,
+    QuantWalkForwardResponse,
 )
 from app.services.okx_trader import OkxApiError
 from app.services.quant_engine import QuantEngine
@@ -113,6 +117,37 @@ async def run_quant_backtest_endpoint(request: Request, body: QuantBacktestReque
         return await _engine(request).run_backtest(body)
     except (ValueError, OkxApiError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/backtest/walk-forward", response_model=QuantWalkForwardResponse)
+async def run_quant_walk_forward_endpoint(request: Request, body: QuantWalkForwardRequest):
+    try:
+        return await _engine(request).run_walk_forward(body)
+    except (ValueError, OkxApiError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/history/sync", response_model=QuantHistorySyncStatusModel)
+async def start_quant_history_sync(request: Request, body: QuantHistorySyncRequest):
+    try:
+        return _engine(request).start_history_sync(body)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/history/status", response_model=QuantHistorySyncStatusModel)
+def get_quant_history_status(
+    request: Request,
+    symbols: str = Query(default=""),
+    interval: IntervalStr = Query(default="5m"),
+):
+    sym_list = [s.strip() for s in symbols.split(",") if s.strip()] if symbols else None
+    return _engine(request).get_history_status(sym_list, interval)
+
+
+@router.post("/history/cancel", response_model=QuantHistorySyncStatusModel)
+async def cancel_quant_history_sync(request: Request):
+    return await _engine(request).cancel_history_sync()
 
 
 @router.post("/bots", response_model=QuantBotModel)

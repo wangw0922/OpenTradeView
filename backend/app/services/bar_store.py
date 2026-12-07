@@ -7,11 +7,14 @@ import time
 from collections import OrderedDict
 from typing import Literal
 
+import numpy as np
+
 from app.core.cache import TTLCache
 from app.core.timeframes import (
     INCREMENTAL_PERIOD_MAP,
     RETENTION_DAYS_BY_INTERVAL,
     TTL_BY_INTERVAL,
+    interval_to_seconds,
 )
 from app.db import get_db
 from app.models import BarModel, BarsResponse
@@ -199,6 +202,189 @@ class BarStoreService:
     ) -> tuple[list[BarModel], int]:
         bars, last_updated, _ = self.read_cached_page(symbol=symbol, interval=interval, session_mode=session_mode, limit=limit)
         return bars, last_updated
+
+    def read_cached_range(
+        self,
+        symbol: str,
+        interval: str,
+        start_ts: int,
+        end_ts: int,
+        session_mode: Literal["eth", "rth"] = "eth",
+        max_bars: int = 12000,
+    ) -> list[BarModel]:
+        """按起止时间从本地 SQLite 缓存升序读取 K 线区间。"""
+        sym = symbol.strip().upper()
+        clauses = ["symbol = ?", "interval = ?", "ts >= ?", "ts <= ?"]
+        params: list[object] = [sym, interval, int(start_ts), int(end_ts)]
+        if session_mode == "rth" and _is_us_rth_filterable(sym, interval):
+            clauses.append("session = 'regular'")
+        with get_db(self.db_path) as conn:
+            rows = conn.execute(
+                f"SELECT ts, open, high, low, close, volume, session, trade_date FROM bars WHERE {' AND '.join(clauses)} ORDER BY ts ASC LIMIT ?",
+                (*params, max(1, int(max_bars))),
+            ).fetchall()
+        return [
+            BarModel(ts=r[0], open=r[1], high=r[2], low=r[3], close=r[4], volume=r[5], session=r[6], trade_date=r[7])
+            for r in rows
+        ]
+
+    async def get_bars_in_range(
+        self,
+        symbol: str,
+        interval: str,
+        start_ts: int,
+        end_ts: int,
+        *,
+        warmup_bars: int = 60,
+        session_mode: Literal["eth", "rth"] = "eth",
+        max_pages: int = 35,
+    ) -> list[BarModel]:
+        """优先复用本地 SQLite 缓存读取指定时间段及前置预热 K 线，缺口时向数据源分页补拉。"""
+        sym = symbol.strip().upper()
+        step_sec = max(60, interval_to_seconds(interval))
+        warmup_start_ts = max(0, int(start_ts) - max(0, int(warmup_bars)) * step_sec)
+        eff_end_ts = min(int(end_ts), int(time.time()))
+        if eff_end_ts <= int(start_ts):
+            return []
+
+        is_crypto = detect_market_type(sym) == "crypto"
+
+        def _needs_fetch(rows: list[BarModel]) -> bool:
+            if not rows:
+                return True
+            if rows[0].ts > warmup_start_ts + step_sec * 3:
+                return True
+            if rows[-1].ts < eff_end_ts - step_sec * 2:
+                return True
+            if is_crypto:
+                expected = max(1, (eff_end_ts - warmup_start_ts) // step_sec)
+                if expected <= max_pages * 100 and len(rows) < int(expected * 0.7):
+                    return True
+            return False
+
+        cached = await asyncio.to_thread(
+            self.read_cached_range, sym, interval, warmup_start_ts, eff_end_ts, session_mode
+        )
+        if _needs_fetch(cached):
+            async with self._get_lock(f"{sym}:{interval}:range"):
+                cached = await asyncio.to_thread(
+                    self.read_cached_range, sym, interval, warmup_start_ts, eff_end_ts, session_mode
+                )
+                if _needs_fetch(cached):
+                    try:
+                        fetched = await self.provider.fetch_bars_range(
+                            sym, interval, warmup_start_ts, eff_end_ts, max_pages=max_pages
+                        )
+                        if fetched:
+                            await asyncio.to_thread(self.save_bars, sym, interval, fetched)
+                            cached = await asyncio.to_thread(
+                                self.read_cached_range, sym, interval, warmup_start_ts, eff_end_ts, session_mode
+                            )
+                    except Exception:
+                        if not cached:
+                            raise
+        return cached
+
+    def read_ohlcv_arrays(
+        self,
+        symbol: str,
+        interval: str,
+        start_ts: int | None = None,
+        end_ts: int | None = None,
+        session_mode: Literal["eth", "rth"] = "eth",
+    ) -> dict[str, np.ndarray]:
+        """直接从 SQLite 批量读取 K 线并转为 NumPy 数组，用于百万级快速向量化回测。"""
+        sym = symbol.strip().upper()
+        clauses = ["symbol = ?", "interval = ?"]
+        params: list[object] = [sym, interval]
+        if start_ts is not None:
+            clauses.append("ts >= ?")
+            params.append(int(start_ts))
+        if end_ts is not None:
+            clauses.append("ts <= ?")
+            params.append(int(end_ts))
+        if session_mode == "rth" and _is_us_rth_filterable(sym, interval):
+            clauses.append("session = 'regular'")
+        with get_db(self.db_path) as conn:
+            rows = conn.execute(
+                f"SELECT ts, open, high, low, close, volume FROM bars WHERE {' AND '.join(clauses)} ORDER BY ts ASC",
+                tuple(params),
+            ).fetchall()
+        if not rows:
+            return {
+                "ts": np.empty(0, dtype=np.int64),
+                "open": np.empty(0, dtype=np.float64),
+                "high": np.empty(0, dtype=np.float64),
+                "low": np.empty(0, dtype=np.float64),
+                "close": np.empty(0, dtype=np.float64),
+                "volume": np.empty(0, dtype=np.float64),
+            }
+        mat = np.asarray(rows, dtype=np.float64)
+        return {
+            "ts": mat[:, 0].astype(np.int64),
+            "open": mat[:, 1],
+            "high": mat[:, 2],
+            "low": mat[:, 3],
+            "close": mat[:, 4],
+            "volume": mat[:, 5],
+        }
+
+    def get_range_coverage(self, symbol: str, interval: str) -> tuple[int | None, int | None, int]:
+        """查询指定品种与周期在本地 SQLite 中的最早时间、最晚时间与总根数。"""
+        sym = symbol.strip().upper()
+        with get_db(self.db_path) as conn:
+            row = conn.execute(
+                "SELECT MIN(ts) AS min_ts, MAX(ts) AS max_ts, COUNT(*) AS cnt FROM bars WHERE symbol = ? AND interval = ?",
+                (sym, interval),
+            ).fetchone()
+        if not row or not row["cnt"]:
+            return None, None, 0
+        return int(row["min_ts"]), int(row["max_ts"]), int(row["cnt"])
+
+    def save_funding_rates(self, symbol: str, rates: list[tuple[int, float]]) -> int:
+        """批量保存永续合约 8 小时历史资金费率到本地 SQLite。"""
+        if not rates:
+            return 0
+        sym = symbol.strip().upper()
+        rows = [(sym, int(ts), float(rate)) for ts, rate in rates]
+        with get_db(self.db_path, write=True) as conn:
+            conn.executemany(
+                "INSERT OR REPLACE INTO quant_funding_rates (symbol, ts, funding_rate) VALUES (?, ?, ?)",
+                rows,
+            )
+        return len(rows)
+
+    def read_funding_rates(
+        self,
+        symbol: str,
+        start_ts: int | None = None,
+        end_ts: int | None = None,
+    ) -> dict[int, float]:
+        """读取指定品种的本地历史资金费率字典 {ts_sec: rate}。"""
+        sym = symbol.strip().upper()
+        clauses = ["symbol = ?"]
+        params: list[object] = [sym]
+        if start_ts is not None:
+            clauses.append("ts >= ?")
+            params.append(int(start_ts))
+        if end_ts is not None:
+            clauses.append("ts <= ?")
+            params.append(int(end_ts))
+        with get_db(self.db_path) as conn:
+            rows = conn.execute(
+                f"SELECT ts, funding_rate FROM quant_funding_rates WHERE {' AND '.join(clauses)} ORDER BY ts ASC",
+                tuple(params),
+            ).fetchall()
+        return {int(r[0]): float(r[1]) for r in rows}
+
+    def get_funding_count(self, symbol: str) -> int:
+        sym = symbol.strip().upper()
+        with get_db(self.db_path) as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM quant_funding_rates WHERE symbol = ?",
+                (sym,),
+            ).fetchone()
+        return int(row["cnt"]) if row and row["cnt"] else 0
 
     async def get_bars(
         self,

@@ -99,7 +99,7 @@ def test_prune_old_bars_respects_retention_policy(tmp_path: Path):
             BarModel(ts=now_ts - 100 * 86400, open=11, high=12, low=10, close=11, volume=1),
         ],
     )
-    # 5m: 超过 730 天应删除，365 天前应保留
+    # 5m: 为支持 1~10 年量化回测已改为永久保留，800 天前与 365 天前均应保留
     store.save_bars(
         "NVDA",
         "5m",
@@ -118,13 +118,13 @@ def test_prune_old_bars_respects_retention_policy(tmp_path: Path):
     )
 
     deleted = store.prune_old_bars(now_ts=now_ts)
-    assert deleted == 2
+    assert deleted == 1
 
     b_1m, _ = store.read_cached_bars("NVDA", "1m", limit=100)
     b_5m, _ = store.read_cached_bars("NVDA", "5m", limit=100)
     b_1d, _ = store.read_cached_bars("NVDA", "1d", limit=100)
     assert len(b_1m) == 1 and b_1m[0].ts == now_ts - 100 * 86400
-    assert len(b_5m) == 1 and b_5m[0].ts == now_ts - 365 * 86400
+    assert len(b_5m) == 2 and b_5m[0].ts == now_ts - 800 * 86400
     assert len(b_1d) == 1 and b_1d[0].ts == now_ts - 3650 * 86400
 
 

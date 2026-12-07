@@ -16,6 +16,7 @@ from app.core.crypto_vault import decrypt_secret, encrypt_secret, mask_secret
 from app.core.http_safe import validate_safe_url
 from app.core.periodic import PeriodicTask
 from app.core.repo import loads_json
+from app.core.timeframes import interval_to_seconds
 from app.db import get_db
 from app.models import (
     BarModel,
@@ -31,18 +32,26 @@ from app.models import (
     QuantEquityPointModel,
     QuantGlobalConfigModel,
     QuantGlobalConfigPatchRequest,
+    QuantHistorySyncRequest,
+    QuantHistorySyncStatusModel,
     QuantOrderModel,
+    QuantWalkForwardRequest,
+    QuantWalkForwardResponse,
 )
 from app.services.alert_engine import clean_telegram_bot_token, send_feishu_notification, send_telegram_notification
 from app.services.bar_store import BarStoreService
 from app.services.okx_trader import OkxApiError, OkxCredentials, OkxTrader, US_STOCK_BASES, quantize_size
+from app.services.quant_history import QuantHistorySyncService
 from app.services.quant_strategies import (
     PRESET_BASKETS,
+    bars_to_arrays,
+    classify_market_regime,
     compute_dynamic_sizing,
     evaluate_momentum_rotation,
     evaluate_trend_breakout_signal,
     recommend_grid_range,
-    run_quant_backtest,
+    run_quant_backtest_arrays,
+    run_walk_forward_arrays,
 )
 from app.services.streamer import QuoteStreamer
 
@@ -156,6 +165,15 @@ class QuantEngine(PeriodicTask):
         self.db_path = db_path or bar_store.db_path
         self.interval_sec = max(3, int(interval_sec))
         self._tick_lock = asyncio.Lock()
+        self.history_sync = QuantHistorySyncService(
+            bar_store=self.bar_store,
+            trader=self.trader,
+            db_path=self.db_path or "",
+        )
+
+    async def stop(self) -> None:
+        await self.history_sync.stop()
+        await super().stop()
 
     # ------------------------------------------------------------------
     # 全局配置与密钥加密仓
@@ -953,6 +971,21 @@ class QuantEngine(PeriodicTask):
         grid_lots: dict[str, Any] = dict(state.get("grid_lots") or {})
 
         if creds is not None:
+            grid_open_orders: dict[str, Any] = dict(state.get("grid_open_orders") or {})
+            if grid_open_orders and (only_inst_type is None or only_inst_type == "SPOT") and bot.symbols:
+                primary = bot.symbols[0]
+                for key, info in list(grid_open_orders.items()):
+                    oid = str(info.get("ord_id") or "")
+                    if oid:
+                        try:
+                            await self.trader.cancel_order(creds, primary, oid)
+                        except Exception:
+                            pass
+                    if info.get("side") == "buy" and info.get("reserved_usdt"):
+                        state["cash_usdt"] = round(float(state.get("cash_usdt", 0.0)) + float(info["reserved_usdt"]), 4)
+                    grid_open_orders.pop(key, None)
+            state["grid_open_orders"] = grid_open_orders
+
             for sym in list(positions.keys()):
                 pos = positions[sym]
                 it = str(pos.get("inst_type") or ("SWAP" if sym.endswith("-SWAP") else "SPOT"))
@@ -1034,32 +1067,186 @@ class QuantEngine(PeriodicTask):
         return {"stopped_count": stopped_count, "errors": errors}
 
     # ------------------------------------------------------------------
-    # 回测与网格推荐封装
+    # 回测、样本外滚动验证、历史数据仓与网格推荐封装
     # ------------------------------------------------------------------
+
+    def start_history_sync(self, req: QuantHistorySyncRequest) -> QuantHistorySyncStatusModel:
+        mode: Literal["spot", "swap"] = "swap" if any(s.strip().upper().endswith("-SWAP") for s in req.symbols) else "spot"
+        symbols = self._normalize_symbols(req.symbols, mode)
+        return self.history_sync.start_sync(req, symbols)
+
+    def get_history_status(self, symbols: list[str] | None = None, interval: str = "5m") -> QuantHistorySyncStatusModel:
+        norm: list[str] | None = None
+        if symbols:
+            clean = [s.strip().upper() for s in symbols if s.strip()]
+            norm = clean or None
+        return self.history_sync.get_status(norm, interval)
+
+    async def cancel_history_sync(self) -> QuantHistorySyncStatusModel:
+        return await self.history_sync.cancel_sync()
 
     async def recommend_grid(self, symbol: str, interval: str = "15m", grid_count: int = 8) -> dict[str, Any]:
         sym = symbol.strip().upper()
         bars_resp = await self.bar_store.get_bars(symbol=sym, interval=interval, session_mode="eth", limit=240, refresh=True)
         return recommend_grid_range(bars_resp.bars, grid_count=grid_count)
 
-    async def run_backtest(self, req: QuantBacktestRequest) -> QuantBacktestResponse:
+    async def _prepare_backtest_inputs(
+        self, req: QuantBacktestRequest
+    ) -> tuple[
+        list[str],
+        dict[str, dict[str, Any]],
+        dict[str, Any],
+        dict[str, dict[int, float]],
+        list[str],
+        int | None,
+        int | None,
+    ]:
         symbols = self._normalize_symbols(req.symbols, req.instrument_mode)
-        bars_map: dict[str, list[BarModel]] = {}
+        arrays_map: dict[str, dict[str, Any]] = {}
         rules_map: dict[str, Any] = {}
+        funding_map: dict[str, dict[int, float]] = {}
+        pre_warnings: list[str] = []
+
+        if req.start_time is not None or req.end_time is not None:
+            now_ts = int(time.time())
+            eff_end = min(req.end_time, now_ts) if req.end_time is not None else now_ts
+            eff_start = req.start_time if req.start_time is not None else max(0, eff_end - 30 * 86400)
+            if eff_end <= eff_start:
+                raise ValueError("回测结束时间必须晚于开始时间")
+
+            sem = asyncio.Semaphore(3)
+            step_sec = max(60, interval_to_seconds(req.interval))
+            warmup_start = max(0, eff_start - 60 * step_sec)
+            expected_bars = max(1, (eff_end - eff_start) // step_sec)
+
+            async def _load_range(sym: str) -> None:
+                async with sem:
+                    min_ts, max_ts, cnt = await asyncio.to_thread(self.bar_store.get_range_coverage, sym, req.interval)
+                    local_covers = (
+                        cnt > 0
+                        and min_ts is not None
+                        and max_ts is not None
+                        and min_ts <= eff_start + step_sec * 4
+                        and max_ts >= eff_end - step_sec * 4
+                    )
+
+                    if req.use_local_only or local_covers:
+                        arrays_map[sym] = await asyncio.to_thread(
+                            self.bar_store.read_ohlcv_arrays, sym, req.interval, warmup_start, eff_end, "eth"
+                        )
+                    elif expected_bars <= 3500:
+                        bars = await self.bar_store.get_bars_in_range(
+                            sym, req.interval, eff_start, eff_end, warmup_bars=60, max_pages=35
+                        )
+                        arrays_map[sym] = (
+                            await asyncio.to_thread(
+                                self.bar_store.read_ohlcv_arrays, sym, req.interval, warmup_start, eff_end, "eth"
+                            )
+                            if bars
+                            else bars_to_arrays([])
+                        )
+                        if not len(arrays_map[sym]["ts"]) and bars:
+                            arrays_map[sym] = bars_to_arrays(bars)
+                        if len(arrays_map[sym]["ts"]) > 0 and int(arrays_map[sym]["ts"][0]) > eff_start + step_sec * 4:
+                            earliest_str = datetime.fromtimestamp(int(arrays_map[sym]["ts"][0]), tz=timezone.utc).strftime("%Y-%m-%d")
+                            pre_warnings.append(f"{sym} 在欧易最早可用历史数据始于 {earliest_str}，已按可用区间回测")
+                    else:
+                        arrays_map[sym] = await asyncio.to_thread(
+                            self.bar_store.read_ohlcv_arrays, sym, req.interval, warmup_start, eff_end, "eth"
+                        )
+                        cur_len = len(arrays_map[sym]["ts"])
+                        if cur_len < 30:
+                            bars = await self.bar_store.get_bars_in_range(
+                                sym, req.interval, eff_start, eff_end, warmup_bars=60, max_pages=35
+                            )
+                            arrays_map[sym] = (
+                                await asyncio.to_thread(
+                                    self.bar_store.read_ohlcv_arrays, sym, req.interval, warmup_start, eff_end, "eth"
+                                )
+                                if bars
+                                else bars_to_arrays([])
+                            )
+                            if not len(arrays_map[sym]["ts"]) and bars:
+                                arrays_map[sym] = bars_to_arrays(bars)
+                            cur_len = len(arrays_map[sym]["ts"])
+                        if cur_len > 0 and int(arrays_map[sym]["ts"][0]) > eff_start + step_sec * 4:
+                            earliest_str = datetime.fromtimestamp(int(arrays_map[sym]["ts"][0]), tz=timezone.utc).strftime("%Y-%m-%d")
+                            pre_warnings.append(
+                                f"{sym} 所选 {req.interval} 区间预计 {expected_bars:,} 根 K线，当前本地可用 {cur_len:,} 根（始于 {earliest_str}）；"
+                                f"若需完整 1~10 年 5m 历史，请先点击「后台同步所选区间数据」"
+                            )
+
+                    if req.include_funding and sym.endswith("-SWAP"):
+                        f_map = await asyncio.to_thread(
+                            self.bar_store.read_funding_rates, sym, eff_start - 28800, eff_end + 28800
+                        )
+                        if not f_map and expected_bars <= 3500 and not req.use_local_only:
+                            try:
+                                rates = await self.trader.fetch_funding_rate_history("live", sym, eff_start, eff_end, max_pages=12)
+                                if rates:
+                                    await asyncio.to_thread(self.bar_store.save_funding_rates, sym, rates)
+                                    f_map = {ts_k: r_v for ts_k, r_v in rates}
+                            except Exception:
+                                pass
+                        funding_map[sym] = f_map
+
+                    try:
+                        rules_map[sym] = await self.trader.get_instrument_rule("live", sym)
+                    except Exception:
+                        pass
+
+            await asyncio.gather(*(_load_range(s) for s in symbols))
+            return symbols, arrays_map, rules_map, funding_map, pre_warnings, eff_start, eff_end
+
         sem = asyncio.Semaphore(4)
 
         async def _load(sym: str) -> None:
             async with sem:
-                resp = await self.bar_store.get_bars(symbol=sym, interval=req.interval, session_mode="eth", limit=400, refresh=True)
-                bars_map[sym] = resp.bars
+                resp = await self.bar_store.get_bars(symbol=sym, interval=req.interval, session_mode="eth", limit=1200, refresh=True)
+                arrays_map[sym] = bars_to_arrays(resp.bars)
+                if req.include_funding and sym.endswith("-SWAP") and resp.bars:
+                    funding_map[sym] = await asyncio.to_thread(
+                        self.bar_store.read_funding_rates, sym, resp.bars[0].ts - 28800, resp.bars[-1].ts + 28800
+                    )
                 try:
                     rules_map[sym] = await self.trader.get_instrument_rule("live", sym)
                 except Exception:
                     pass
 
         await asyncio.gather(*(_load(s) for s in symbols))
-        req_norm = req.model_copy(update={"symbols": symbols})
-        return run_quant_backtest(req_norm, bars_map, rules_map)
+        return symbols, arrays_map, rules_map, funding_map, pre_warnings, None, None
+
+    async def run_backtest(self, req: QuantBacktestRequest) -> QuantBacktestResponse:
+        symbols, arrays_map, rules_map, funding_map, pre_warnings, eff_start, eff_end = await self._prepare_backtest_inputs(req)
+        req_norm = req.model_copy(
+            update={"symbols": symbols, **({"start_time": eff_start, "end_time": eff_end} if eff_start is not None else {})}
+        )
+        res = await asyncio.to_thread(
+            run_quant_backtest_arrays,
+            req_norm,
+            arrays_map,
+            rules_by_symbol=rules_map,
+            funding_by_symbol=funding_map,
+        )
+        if pre_warnings:
+            return res.model_copy(update={"warnings": list(dict.fromkeys([*pre_warnings, *res.warnings]))})
+        return res
+
+    async def run_walk_forward(self, req: QuantWalkForwardRequest) -> QuantWalkForwardResponse:
+        symbols, arrays_map, rules_map, funding_map, pre_warnings, eff_start, eff_end = await self._prepare_backtest_inputs(req)
+        req_norm = req.model_copy(
+            update={"symbols": symbols, **({"start_time": eff_start, "end_time": eff_end} if eff_start is not None else {})}
+        )
+        res = await asyncio.to_thread(
+            run_walk_forward_arrays,
+            req_norm,
+            arrays_map,
+            rules_by_symbol=rules_map,
+            funding_by_symbol=funding_map,
+        )
+        if pre_warnings:
+            return res.model_copy(update={"warnings": list(dict.fromkeys([*pre_warnings, *res.warnings]))})
+        return res
 
     # ------------------------------------------------------------------
     # 7×24 巡检调度与分级风控熔断
@@ -1215,6 +1402,7 @@ class QuantEngine(PeriodicTask):
                     current_stop_loss=cur_pos.get("stop_loss") if cur_pos else None,
                     peak_price=cur_pos.get("peak_px") if cur_pos else None,
                     params=bot.params,
+                    regime_filter=bool(bot.params.get("regime_filter", True)),
                 )
                 if cur_pos is not None:
                     cur_px = prices_map.get(sym, float(bars[-1].close))
@@ -1280,70 +1468,192 @@ class QuantEngine(PeriodicTask):
                     state["grid_upper"] = upper
                 levels = [lower + i * (upper - lower) / grid_count for i in range(grid_count + 1)]
                 rule = await self.trader.get_instrument_rule(bot.env, primary)
+                use_regime = bool(bot.params.get("regime_filter", True))
+                regime_name, adx_val = classify_market_regime(bars) if use_regime else ("ranging", 20.0)
+                bad_grid_regime = use_regime and regime_name in ("trend_down", "volatile_shock")
+                exec_mode = str(bot.params.get("execution_mode") or "taker_market")
 
-                # 先卖出高抛格
-                for g_idx_str in sorted(list(grid_lots.keys()), key=lambda x: int(x)):
-                    g_idx = int(g_idx_str)
-                    sell_px = levels[min(grid_count, g_idx + 1)]
-                    if px >= sell_px:
-                        lot = grid_lots.pop(g_idx_str)
-                        await self._close_single_position(
-                            bot,
-                            creds,
-                            state,
-                            primary,
-                            {
-                                "inst_type": rule.inst_type,
-                                "side": "long",
-                                "qty": float(lot["qty"]),
-                                "entry_px": float(lot["entry_px"]),
-                                "ct_val": rule.ct_val,
-                                "leverage": 1,
-                            },
-                            f"网格第 {g_idx + 1} 格触及 {sell_px:.4f} 高抛止盈",
-                        )
+                if exec_mode == "maker_limit":
+                    open_orders: dict[str, Any] = dict(state.get("grid_open_orders") or {})
+                    # 1. 轮询同步现有 Maker 挂单成交/撤单状态
+                    for key, info in list(open_orders.items()):
+                        oid = str(info.get("ord_id") or "")
+                        if not oid:
+                            open_orders.pop(key, None)
+                            continue
+                        try:
+                            od = await self.trader.get_order(creds, primary, oid)
+                        except Exception:
+                            continue
+                        od_state = str(od.get("state") or "")
+                        g_idx_str = str(info.get("g_idx") or "0")
+                        if od_state == "filled":
+                            fill_px = float(od.get("avg_px") or info.get("px") or px)
+                            qty = float(od.get("acc_fill_sz") or info.get("sz") or 0.0)
+                            notional = qty * rule.ct_val * fill_px
+                            fee = float(od.get("fee") or notional * 0.0002)
+                            if info.get("side") == "buy" and qty > 0:
+                                reserved = float(info.get("reserved_usdt") or (notional + fee))
+                                actual_cost = notional + fee
+                                if reserved > actual_cost:
+                                    state["cash_usdt"] = round(float(state.get("cash_usdt", 0.0)) + (reserved - actual_cost), 4)
+                                grid_lots[g_idx_str] = {"qty": qty, "entry_px": fill_px, "ts": now_ts}
+                                self._record_order(
+                                    bot=bot, symbol=primary, inst_type=rule.inst_type, side="buy",
+                                    action="open_long", leverage=1, sz=qty, notional_usdt=notional,
+                                    req_price=float(info.get("px") or fill_px), fill_price=fill_px,
+                                    fee_usdt=fee, realized_pnl_usdt=None, okx_ord_id=oid, okx_algo_id="",
+                                    status="filled", reason=f"网格第 {int(g_idx_str) + 1} 格 Maker 限价买单成交",
+                                )
+                            elif info.get("side") == "sell" and qty > 0:
+                                entry_px = float(info.get("entry_px") or fill_px)
+                                net_pnl = round((fill_px - entry_px) * qty * rule.ct_val - fee, 4)
+                                state["cash_usdt"] = round(float(state.get("cash_usdt", 0.0)) + max(0.0, notional - fee), 4)
+                                state["realized_pnl_usdt"] = round(float(state.get("realized_pnl_usdt", 0.0)) + net_pnl, 4)
+                                grid_lots.pop(g_idx_str, None)
+                                self._record_order(
+                                    bot=bot, symbol=primary, inst_type=rule.inst_type, side="sell",
+                                    action="close", leverage=1, sz=qty, notional_usdt=notional,
+                                    req_price=float(info.get("px") or fill_px), fill_price=fill_px,
+                                    fee_usdt=fee, realized_pnl_usdt=net_pnl, okx_ord_id=oid, okx_algo_id="",
+                                    status="filled", reason=f"网格第 {int(g_idx_str) + 1} 格 Maker 高抛止盈成交",
+                                )
+                            open_orders.pop(key, None)
+                        elif od_state in ("canceled", "mmp_canceled"):
+                            if info.get("side") == "buy" and info.get("reserved_usdt"):
+                                state["cash_usdt"] = round(float(state.get("cash_usdt", 0.0)) + float(info["reserved_usdt"]), 4)
+                            open_orders.pop(key, None)
 
-                # 再买入低吸格
-                if not buy_paused:
-                    tick = await self.trader.fetch_ticker_spread(bot.env, primary)
-                    spread = tick.get("spread_bps")
-                    if spread is not None and spread > max_spread_bps:
-                        state["last_note"] = f"{primary} 当前点差 {spread:.1f} bps 超过保护线 {max_spread_bps:.1f} bps，暂缓网格买入"
+                    # 2. 为已持仓且尚无卖单的网格补挂 post_only 止盈卖单
+                    for g_idx_str, lot in list(grid_lots.items()):
+                        sell_key = f"sell:{g_idx_str}"
+                        if sell_key in open_orders:
+                            continue
+                        sell_px = levels[min(grid_count, int(g_idx_str) + 1)]
+                        if sell_px > px * 1.0005:
+                            try:
+                                ord_res = await self.trader.place_order(
+                                    creds, primary, "sell", float(lot["qty"]), ord_type="post_only", px=sell_px
+                                )
+                                open_orders[sell_key] = {
+                                    "ord_id": str(ord_res.get("ord_id") or ""),
+                                    "side": "sell",
+                                    "g_idx": int(g_idx_str),
+                                    "px": sell_px,
+                                    "sz": float(lot["qty"]),
+                                    "entry_px": float(lot["entry_px"]),
+                                }
+                            except OkxApiError:
+                                pass
+
+                    # 3. 行情健康时挂最多 2 档下方 post_only 买单
+                    if buy_paused or bad_grid_regime:
+                        if bad_grid_regime:
+                            state["last_note"] = f"行情状态机保护：当前为{'空头单边' if regime_name == 'trend_down' else '极端暴动'} (ADX={adx_val:.1f})，暂停网格挂买"
                     else:
                         per_grid_budget = bot.budget_usdt / max(2, grid_count // 2)
                         avail_cash = float(state.get("cash_usdt", bot.budget_usdt))
-                        for g_idx in range(grid_count):
-                            if str(g_idx) in grid_lots:
+                        placed_cnt = 0
+                        for g_idx in range(grid_count - 1, -1, -1):
+                            if placed_cnt >= 2:
+                                break
+                            buy_key = f"buy:{g_idx}"
+                            if str(g_idx) in grid_lots or buy_key in open_orders:
                                 continue
                             buy_px = levels[g_idx]
-                            if px <= buy_px and avail_cash >= min(per_grid_budget, 1.0):
-                                raw_sz = min(per_grid_budget, avail_cash * 0.92) / (px * rule.ct_val)
+                            if buy_px < px * 0.9995 and avail_cash >= min(per_grid_budget, 1.0):
+                                raw_sz = min(per_grid_budget, avail_cash * 0.92) / (buy_px * rule.ct_val)
                                 q_sz = quantize_size(raw_sz, rule.lot_sz, rule.min_sz)
                                 if q_sz > 0:
-                                    try:
-                                        if rule.inst_type == "SWAP":
-                                            await self.trader.set_isolated_leverage(creds, primary, 1)
-                                        ord_res = await self.trader.place_order(creds, primary, "buy", q_sz, ord_type="market")
-                                        notional = q_sz * rule.ct_val * px
-                                        fee = notional * 0.001
-                                        state["cash_usdt"] = round(max(0.0, avail_cash - notional - fee), 4)
-                                        avail_cash = float(state["cash_usdt"])
-                                        grid_lots[str(g_idx)] = {"qty": q_sz, "entry_px": px, "ts": now_ts}
-                                        self._record_order(
-                                            bot=bot, symbol=primary, inst_type=rule.inst_type, side="buy",
-                                            action="open_long", leverage=1, sz=q_sz, notional_usdt=notional,
-                                            req_price=px, fill_price=px, fee_usdt=fee, realized_pnl_usdt=None,
-                                            okx_ord_id=str(ord_res.get("ord_id") or ""), okx_algo_id="",
-                                            status="filled", reason=f"网格第 {g_idx + 1} 格触及 {buy_px:.4f} 低吸建仓",
-                                        )
-                                        await self._push_feishu(
-                                            f"欧易网格低吸买入 {primary}",
-                                            env=bot.env, bot_name=bot.name, symbol=primary,
-                                            detail=f"触发第 {g_idx + 1} 格 ({buy_px:.4f})，现价 {px:.4f} 买入 {q_sz}",
-                                        )
-                                        break
-                                    except OkxApiError as exc:
-                                        state["last_note"] = str(exc)
+                                    reserved = round(q_sz * rule.ct_val * buy_px * 1.0005, 4)
+                                    if avail_cash >= reserved:
+                                        try:
+                                            if rule.inst_type == "SWAP":
+                                                await self.trader.set_isolated_leverage(creds, primary, 1)
+                                            ord_res = await self.trader.place_order(
+                                                creds, primary, "buy", q_sz, ord_type="post_only", px=buy_px
+                                            )
+                                            state["cash_usdt"] = round(max(0.0, avail_cash - reserved), 4)
+                                            avail_cash = float(state["cash_usdt"])
+                                            open_orders[buy_key] = {
+                                                "ord_id": str(ord_res.get("ord_id") or ""),
+                                                "side": "buy",
+                                                "g_idx": g_idx,
+                                                "px": buy_px,
+                                                "sz": q_sz,
+                                                "reserved_usdt": reserved,
+                                            }
+                                            placed_cnt += 1
+                                        except OkxApiError as exc:
+                                            state["last_note"] = str(exc)
+                    state["grid_open_orders"] = open_orders
+                else:
+                    # Taker 市价模式：先卖出高抛格
+                    for g_idx_str in sorted(list(grid_lots.keys()), key=lambda x: int(x)):
+                        g_idx = int(g_idx_str)
+                        sell_px = levels[min(grid_count, g_idx + 1)]
+                        if px >= sell_px:
+                            lot = grid_lots.pop(g_idx_str)
+                            await self._close_single_position(
+                                bot,
+                                creds,
+                                state,
+                                primary,
+                                {
+                                    "inst_type": rule.inst_type,
+                                    "side": "long",
+                                    "qty": float(lot["qty"]),
+                                    "entry_px": float(lot["entry_px"]),
+                                    "ct_val": rule.ct_val,
+                                    "leverage": 1,
+                                },
+                                f"网格第 {g_idx + 1} 格触及 {sell_px:.4f} 高抛止盈",
+                            )
+
+                    # 再买入低吸格（受行情状态机保护）
+                    if not buy_paused:
+                        if bad_grid_regime:
+                            state["last_note"] = f"行情状态机保护：当前为{'空头单边' if regime_name == 'trend_down' else '极端暴动'} (ADX={adx_val:.1f})，暂停网格低吸防深套"
+                        else:
+                            tick = await self.trader.fetch_ticker_spread(bot.env, primary)
+                            spread = tick.get("spread_bps")
+                            if spread is not None and spread > max_spread_bps:
+                                state["last_note"] = f"{primary} 当前点差 {spread:.1f} bps 超过保护线 {max_spread_bps:.1f} bps，暂缓网格买入"
+                            else:
+                                per_grid_budget = bot.budget_usdt / max(2, grid_count // 2)
+                                avail_cash = float(state.get("cash_usdt", bot.budget_usdt))
+                                for g_idx in range(grid_count):
+                                    if str(g_idx) in grid_lots:
+                                        continue
+                                    buy_px = levels[g_idx]
+                                    if px <= buy_px and avail_cash >= min(per_grid_budget, 1.0):
+                                        raw_sz = min(per_grid_budget, avail_cash * 0.92) / (px * rule.ct_val)
+                                        q_sz = quantize_size(raw_sz, rule.lot_sz, rule.min_sz)
+                                        if q_sz > 0:
+                                            try:
+                                                if rule.inst_type == "SWAP":
+                                                    await self.trader.set_isolated_leverage(creds, primary, 1)
+                                                ord_res = await self.trader.place_order(creds, primary, "buy", q_sz, ord_type="market")
+                                                notional = q_sz * rule.ct_val * px
+                                                fee = notional * 0.001
+                                                state["cash_usdt"] = round(max(0.0, avail_cash - notional - fee), 4)
+                                                avail_cash = float(state["cash_usdt"])
+                                                grid_lots[str(g_idx)] = {"qty": q_sz, "entry_px": px, "ts": now_ts}
+                                                self._record_order(
+                                                    bot=bot, symbol=primary, inst_type=rule.inst_type, side="buy",
+                                                    action="open_long", leverage=1, sz=q_sz, notional_usdt=notional,
+                                                    req_price=px, fill_price=px, fee_usdt=fee, realized_pnl_usdt=None,
+                                                    okx_ord_id=str(ord_res.get("ord_id") or ""), okx_algo_id="",
+                                                    status="filled", reason=f"网格第 {g_idx + 1} 格触及 {buy_px:.4f} 低吸建仓",
+                                                )
+                                                await self._push_feishu(
+                                                    f"欧易网格低吸买入 {primary}",
+                                                    env=bot.env, bot_name=bot.name, symbol=primary,
+                                                    detail=f"触发第 {g_idx + 1} 格 ({buy_px:.4f})，现价 {px:.4f} 买入 {q_sz}",
+                                                )
+                                                break
+                                            except OkxApiError as exc:
+                                                state["last_note"] = str(exc)
 
         elif bot.strategy_type == "momentum_rotation":
             rot_interval_sec = max(60, int(bot.params.get("rebalance_minutes", 60)) * 60)
