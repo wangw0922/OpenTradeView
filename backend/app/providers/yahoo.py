@@ -202,10 +202,11 @@ class YahooProvider(MarketDataProvider):
         price: float | None = None
         prev_close: float | None = prev_close_meta
         updated_at = reg_ts if reg_ts > 0 else now_ts
-        status = get_current_market_status(sym)
+        status = get_current_market_status(sym, now_ts=now_ts)
 
         if is_us_equity_symbol(sym):
             cur_us_sess = classify_us_equity_session(now_ts)[0]
+            last_1m_sess = classify_us_equity_session(last_1m_ts)[0] if last_1m_ts is not None else None
             latest_ov = None
             if self.enable_overnight_backfill and cur_us_sess == "overnight":
                 cache_key = (sym, "15second", "hour")
@@ -225,16 +226,32 @@ class YahooProvider(MarketDataProvider):
                 prev_close = reg_px if (reg_px is not None and reg_px > 0) else prev_close_meta
                 updated_at = latest_ov.ts
                 status = get_current_market_status(sym, now_ts=latest_ov.ts)
-            elif last_1m_close is not None and last_1m_ts is not None and last_1m_ts > reg_ts + 60:
+            elif (
+                last_1m_close is not None
+                and last_1m_ts is not None
+                and last_1m_ts > reg_ts + 60
+                and last_1m_sess in ("pre", "post", "overnight")
+            ):
                 price = last_1m_close
                 prev_close = reg_px if (reg_px is not None and reg_px > 0) else prev_close_meta
                 updated_at = last_1m_ts
-                status = get_current_market_status(sym, now_ts=last_1m_ts)
+                status = get_current_market_status(sym, now_ts=now_ts if cur_us_sess == "closed" else last_1m_ts)
             else:
-                price = reg_px if reg_px is not None else last_1m_close
+                if (
+                    last_1m_close is not None
+                    and last_1m_ts is not None
+                    and last_1m_ts > reg_ts + 60
+                    and last_1m_sess == "regular"
+                ):
+                    price = last_1m_close
+                    updated_at = last_1m_ts
+                else:
+                    price = reg_px if reg_px is not None else last_1m_close
+                    updated_at = reg_ts if reg_ts > 0 else (last_1m_ts or now_ts)
                 prev_close = prev_close_meta
-                updated_at = reg_ts if reg_ts > 0 else (last_1m_ts or now_ts)
-                if cur_us_sess == "overnight" and reg_ts > 0:
+                if cur_us_sess == "closed":
+                    status = get_current_market_status(sym, now_ts=now_ts)
+                elif cur_us_sess == "overnight" and reg_ts > 0:
                     status = get_current_market_status(sym, now_ts=reg_ts)
         else:
             if last_1m_close is not None and last_1m_ts is not None and last_1m_ts >= reg_ts:

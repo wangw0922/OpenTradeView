@@ -54,3 +54,36 @@ def test_non_equity_sessions():
     # 周日 12:00 ET 期货未开盘，18:00 ET 后开盘
     assert classify_bar_session("GC=F", _ts_et(2026, 12, 6, 12, 0), "5m")[0] == "closed"
     assert classify_bar_session("GC=F", _ts_et(2026, 12, 6, 18, 30), "5m")[0] == "futures"
+
+
+def test_non_us_exchange_and_index_sessions():
+    def _ts(tz_name: str, y: int, m: int, d: int, hh: int, mm: int) -> int:
+        return int(datetime(y, m, d, hh, mm, tzinfo=ZoneInfo(tz_name)).timestamp())
+
+    # A 股（2026-12-07 周一）：早盘/午盘开市，午休与收盘后及周末休市
+    assert classify_bar_session("510300.SS", _ts("Asia/Shanghai", 2026, 12, 7, 10, 0), "5m") == ("regular", "2026-12-07")
+    assert classify_bar_session("510300.SS", _ts("Asia/Shanghai", 2026, 12, 7, 12, 0), "5m") == ("closed", "2026-12-07")
+    assert classify_bar_session("159915.SZ", _ts("Asia/Shanghai", 2026, 12, 7, 15, 5), "5m") == ("closed", "2026-12-07")
+    assert classify_bar_session("510300.SS", _ts("Asia/Shanghai", 2026, 12, 6, 10, 0), "5m")[0] == "closed"
+
+    # 港股与港股指数
+    assert classify_bar_session("2800.HK", _ts("Asia/Hong_Kong", 2026, 12, 7, 10, 30), "5m")[0] == "regular"
+    assert classify_bar_session("^HSI", _ts("Asia/Hong_Kong", 2026, 12, 7, 12, 30), "5m")[0] == "closed"
+    assert classify_bar_session("HSTECH.HK", _ts("Asia/Hong_Kong", 2026, 12, 7, 16, 15), "5m")[0] == "closed"
+
+    # 台股 / 日经 / 韩国 KOSPI 200
+    assert classify_bar_session("006204.TW", _ts("Asia/Taipei", 2026, 12, 7, 10, 0), "5m")[0] == "regular"
+    assert classify_bar_session("006204.TW", _ts("Asia/Taipei", 2026, 12, 7, 14, 0), "5m")[0] == "closed"
+    assert classify_bar_session("^N225", _ts("Asia/Tokyo", 2026, 12, 7, 10, 0), "5m")[0] == "regular"
+    assert classify_bar_session("^N225", _ts("Asia/Tokyo", 2026, 12, 7, 12, 0), "5m")[0] == "closed"
+    assert classify_bar_session("^N225", _ts("Asia/Tokyo", 2026, 12, 7, 14, 0), "5m")[0] == "regular"
+    assert classify_bar_session("^N225", _ts("Asia/Tokyo", 2026, 12, 7, 15, 35), "5m")[0] == "closed"
+    assert classify_bar_session("^KS200", _ts("Asia/Seoul", 2026, 12, 7, 10, 0), "5m")[0] == "regular"
+    assert classify_bar_session("^KS200", _ts("Asia/Seoul", 2026, 12, 7, 15, 35), "5m")[0] == "closed"
+
+    # VIX 与 VXN（美东时间）
+    assert classify_bar_session("^VIX", _ts_et(2026, 12, 7, 3, 30), "5m")[0] == "regular"
+    assert classify_bar_session("^VIX", _ts_et(2026, 12, 7, 17, 0), "5m")[0] == "closed"
+    assert classify_bar_session("^VXN", _ts_et(2026, 12, 7, 9, 30), "5m")[0] == "regular"
+    assert classify_bar_session("^VXN", _ts_et(2026, 12, 7, 8, 30), "5m")[0] == "closed"
+    assert classify_bar_session("^VXN", _ts_et(2026, 12, 6, 11, 0), "5m")[0] == "closed"

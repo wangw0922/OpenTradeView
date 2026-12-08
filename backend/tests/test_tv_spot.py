@@ -8,21 +8,30 @@ from typing import Any
 
 import pytest
 
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
 from app.db import init_db
 from app.providers.composite import CompositeMarketDataProvider
 from app.providers.overnight import _pack_tv_msg, parse_tv_frames
 from app.providers.tv_spot import TvSpotProvider
 from app.providers.yahoo import YahooProvider
 from app.services.bar_store import BarStoreService
-from app.services.streamer import QuoteStreamer
+from app.services.streamer import QuoteStreamer, apply_tick_to_bar
 from app.services.tv_live import TvSpotLiveClient, normalize_tv_spot_tick
 from app.sessions import detect_market_type, is_tv_spot_symbol, to_tv_spot_symbol
 
 
 def test_tv_spot_symbol_mapping_and_market_type():
     assert is_tv_spot_symbol("XAUUSD")
-    assert is_tv_spot_symbol("gold")
+    assert is_tv_spot_symbol("XAUUSD=X")
     assert is_tv_spot_symbol("XAGUSD")
+    assert is_tv_spot_symbol("XAGUSD=X")
+    # 短词 GOLD / SILVER 不应劫持同名美股（如 Gold.com, Inc.）
+    assert not is_tv_spot_symbol("GOLD")
+    assert not is_tv_spot_symbol("gold")
+    assert not is_tv_spot_symbol("SILVER")
+    assert detect_market_type("GOLD") == "us_equity"
     assert not is_tv_spot_symbol("GC=F")
     assert to_tv_spot_symbol("XAUUSD") == "TVC:GOLD"
     assert to_tv_spot_symbol("XAGUSD") == "TVC:SILVER"
@@ -220,3 +229,31 @@ async def test_composite_routes_tv_spot_and_streamer_live_ticks(tmp_path: Path):
     assert any(q["price"] == 3788.10 and q["prev_close"] == 3780.08 for q in gold_quotes)
     gold_bars = [m["bar"] for m in cws.sent if m.get("type") == "bar" and m.get("symbol") == "XAUUSD"]
     assert any(b["close"] == 3788.10 and b["ts"] == 1796713200 for b in gold_bars)
+
+
+def test_tv_spot_1d_live_tick_ny17_rollover_no_duplicate_bar():
+    et = ZoneInfo("America/New_York")
+    prov = TvSpotProvider()
+    # 周一 2026-12-07 18:00 ET 开盘日线柱，按 NY 17:00 日切归属周二 2026-12-08
+    ts_mon_18et = int(datetime(2026, 12, 7, 18, 0, tzinfo=et).timestamp())
+    hist_bars = prov._parse_series_bars("XAUUSD", "1d", [[ts_mon_18et, 3780.0, 3790.0, 3775.0, 3785.0, 0]])
+    assert len(hist_bars) == 1
+    hist_bar = hist_bars[0]
+    assert hist_bar.session == "futures"
+    assert hist_bar.trade_date == "2026-12-08"
+
+    # 同交易日美东周一 19:30 ET 实时 Tick 必须原地合并，不能新开错位日线柱
+    ts_mon_1930et = int(datetime(2026, 12, 7, 19, 30, tzinfo=et).timestamp())
+    merged_bar = apply_tick_to_bar(hist_bar, "XAUUSD", "1d", 3792.0, ts_mon_1930et)
+    assert merged_bar is not None
+    assert merged_bar.ts == hist_bar.ts
+    assert merged_bar.trade_date == "2026-12-08"
+    assert merged_bar.high == 3792.0
+    assert merged_bar.close == 3792.0
+
+    # 跨过周二 17:00 ET 日切，周二 17:30 ET 实时 Tick 正确开启 2026-12-09 新日线柱
+    ts_tue_1730et = int(datetime(2026, 12, 8, 17, 30, tzinfo=et).timestamp())
+    next_bar = apply_tick_to_bar(merged_bar, "XAUUSD", "1d", 3795.0, ts_tue_1730et)
+    assert next_bar is not None
+    assert next_bar.trade_date == "2026-12-09"
+    assert next_bar.ts > hist_bar.ts

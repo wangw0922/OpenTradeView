@@ -141,7 +141,7 @@ class QuoteStreamer:
         if cached_at is None or (time.monotonic() - cached_at) > max_age_sec:
             return None
         q = self._latest_quotes.get(sym)
-        if q is None or q.price is None:
+        if q is None or q.price is None or q.prev_close is None or q.prev_close <= 0:
             return None
         return q
 
@@ -540,14 +540,20 @@ class QuoteStreamer:
                         now_mono = time.monotonic()
                         if fetched_bar.close > 0 and (now_mono - self._last_ws_tick_at.get(sym, 0.0)) >= 15.0:
                             cur_q = self._latest_quotes.get(sym)
-                            if cur_q is None or fetched_bar.ts >= (cur_q.updated_at or 0):
-                                prev_close = float(cur_q.prev_close) if (cur_q and cur_q.prev_close and cur_q.prev_close > 0) else None
-                                change = (fetched_bar.close - prev_close) if prev_close else None
-                                change_pct = ((change / prev_close) * 100.0) if (change is not None and prev_close) else None
-                                status = get_current_market_status(sym, now_ts=fetched_bar.ts)
+                            if (
+                                cur_q is not None
+                                and cur_q.prev_close is not None
+                                and cur_q.prev_close > 0
+                                and fetched_bar.ts >= (cur_q.updated_at or 0)
+                            ):
+                                prev_close = float(cur_q.prev_close)
+                                change = fetched_bar.close - prev_close
+                                change_pct = (change / prev_close) * 100.0
+                                cur_status = get_current_market_status(sym)
+                                status = cur_status if cur_status["session"] == "closed" else get_current_market_status(sym, now_ts=fetched_bar.ts)
                                 synced_quote = QuoteModel(
                                     symbol=sym,
-                                    name=(cur_q.name if cur_q and cur_q.name else sym),
+                                    name=(cur_q.name if cur_q.name else sym),
                                     price=fetched_bar.close,
                                     prev_close=prev_close,
                                     change=change,
@@ -555,7 +561,7 @@ class QuoteStreamer:
                                     market_type=status["market_type"],
                                     session=status["session"],
                                     session_label=status["session_label"],
-                                    currency=(cur_q.currency if cur_q and cur_q.currency else "USD"),
+                                    currency=(cur_q.currency if cur_q.currency else "USD"),
                                     updated_at=fetched_bar.ts,
                                 )
                                 self._latest_quotes.set(sym, synced_quote)
@@ -569,7 +575,11 @@ class QuoteStreamer:
 
     async def _sync_bars_once(self) -> None:
         if self._clients:
-            missing_q = [s for s in sorted(self._symbol_clients.keys()) if self._latest_quotes.get(s) is None][:30]
+            missing_q = [
+                s
+                for s in sorted(self._symbol_clients.keys())
+                if (q := self._latest_quotes.get(s)) is None or q.prev_close is None
+            ][:30]
             await self._fetch_and_broadcast(missing_q, list(self._pair_clients.keys())[:8], refresh_bars=True)
 
     async def _tick_once(self) -> None:
@@ -673,23 +683,114 @@ class QuoteStreamer:
             except Exception as exc:
                 logger.debug("夜盘实时兜底柱落库跳过: %s", exc)
 
+    async def _poll_silent_us_session_symbols(self, *, include_watchlist: bool = False) -> None:
+        """在美股盘前/盘中/盘后期间，为 Yahoo WS 未推流的静默美股标的提供报价与活跃图表柱兜底轮询。"""
+        if not self.enable_yahoo_ws or not self._clients:
+            return
+        now_sec = int(time.time())
+        if classify_us_equity_session(now_sec)[0] not in ("pre", "regular", "post"):
+            return
+        now_mono = time.monotonic()
+        active_pairs_by_sym: dict[str, list[str]] = {}
+        for p_sym, p_iv in list(self._pair_clients.keys()):
+            if is_us_equity_symbol(p_sym):
+                active_pairs_by_sym.setdefault(p_sym, []).append(p_iv)
+        silent_active = sorted(s for s in active_pairs_by_sym if (now_mono - self._last_ws_tick_at.get(s, 0.0)) >= 15.0)[:8]
+        silent_watchlist: list[str] = []
+        if include_watchlist:
+            candidates = [
+                s
+                for s in list(self._symbol_clients.keys())
+                if is_us_equity_symbol(s)
+                and s not in active_pairs_by_sym
+                and (now_mono - self._last_ws_tick_at.get(s, 0.0)) >= 20.0
+                and (now_mono - self._quote_cached_at.get(s, 0.0)) >= 20.0
+            ]
+            candidates.sort(key=lambda s: (self._quote_cached_at.get(s, 0.0), s))
+            silent_watchlist = candidates[:20]
+        target_syms = list(dict.fromkeys([*silent_active, *silent_watchlist]))
+        if not target_syms:
+            return
+
+        sem = asyncio.Semaphore(5)
+        active_set = set(silent_active)
+
+        async def _refresh_us_one(sym: str) -> None:
+            async with sem:
+                try:
+                    q = await self.provider.fetch_quote(sym)
+                except Exception:
+                    return
+                if q.price is None or q.price <= 0:
+                    return
+                cur_q = self._latest_quotes.get(sym)
+                if (
+                    cur_q is not None
+                    and cur_q.prev_close is not None
+                    and cur_q.prev_close > 0
+                    and cur_q.updated_at
+                    and q.updated_at
+                    and q.updated_at < cur_q.updated_at
+                ):
+                    return
+                tick_ts = int(q.updated_at or time.time())
+                self._latest_quotes.set(sym, q)
+                self._quote_cached_at[sym] = time.monotonic()
+
+                bars_to_send: dict[tuple[str, str], BarModel] = {}
+                if sym in active_set:
+                    for iv in active_pairs_by_sym.get(sym, ()):
+                        seed_bar = self._latest_bars.get((sym, iv))
+                        next_bar = (
+                            apply_tick_to_bar(seed_bar, sym, iv, q.price, tick_ts, 0.0)
+                            if seed_bar is not None
+                            else _seed_intraday_bar(sym, iv, q.price, tick_ts, 0.0)
+                        )
+                        if next_bar is not None:
+                            self._latest_bars.set((sym, iv), next_bar)
+                            self._pending_persist[(sym, iv, next_bar.ts)] = next_bar
+                            bars_to_send[(sym, iv)] = next_bar
+                await self._broadcast_symbol_update(sym, quote=q, bars_to_send=bars_to_send)
+
+        await asyncio.gather(*(_refresh_us_one(s) for s in target_syms), return_exceptions=True)
+
+    async def _poll_silent_us_symbols(self, *, include_watchlist: bool = False) -> None:
+        """按当前美股时段分派夜盘（Robinhood 15s）或盘前/盘中/盘后（Yahoo v8）静默美股轮询。"""
+        sess = classify_us_equity_session(int(time.time()))[0]
+        if sess == "overnight":
+            await self._poll_silent_overnight_symbols(include_watchlist=include_watchlist)
+        elif sess in ("pre", "regular", "post"):
+            await self._poll_silent_us_session_symbols(include_watchlist=include_watchlist)
+
     async def _poll_silent_non_us_symbols(self) -> None:
-        """每 15s 刷新未获 WS 推流的非美股/非加密标的（COMEX 期货、外汇、指数），并同步更新活跃图表柱。"""
+        """每 15s 刷新未获 WS 推流的非美股/非加密标的（COMEX 期货、外汇、开市指数与亚太），休市跳过并公平轮转。"""
         if not (self.enable_yahoo_ws or self.enable_okx_ws or self.enable_tv_ws) or not self._clients:
             return
         now_mono = time.monotonic()
-        silent_syms = sorted(
-            s
-            for s in list(self._symbol_clients.keys())
-            if not is_crypto_symbol(s) and not is_us_equity_symbol(s) and (now_mono - self._last_ws_tick_at.get(s, 0.0)) >= 15.0
-        )[:25]
+        now_sec = int(time.time())
+        active_pairs_by_sym: dict[str, list[str]] = {}
+        for p_sym, p_iv in list(self._pair_clients.keys()):
+            active_pairs_by_sym.setdefault(p_sym, []).append(p_iv)
+        active_syms = set(active_pairs_by_sym.keys())
+
+        candidates: list[str] = []
+        for s in list(self._symbol_clients.keys()):
+            if is_crypto_symbol(s) or is_us_equity_symbol(s):
+                continue
+            if (now_mono - self._last_ws_tick_at.get(s, 0.0)) < 15.0:
+                continue
+            if get_current_market_status(s, now_ts=now_sec)["session"] == "closed":
+                cur_q = self._latest_quotes.get(s)
+                if cur_q is not None and cur_q.price is not None and cur_q.prev_close is not None and cur_q.session == "closed":
+                    continue
+            candidates.append(s)
+
+        candidates.sort(key=lambda s: (0 if s in active_syms else 1, self._quote_cached_at.get(s, 0.0), s))
+        silent_syms = candidates[:25]
         if not silent_syms:
             return
 
         sem = asyncio.Semaphore(6)
-        active_pairs_by_sym: dict[str, list[str]] = {}
-        for p_sym, p_iv in list(self._pair_clients.keys()):
-            active_pairs_by_sym.setdefault(p_sym, []).append(p_iv)
 
         async def _refresh_one(sym: str) -> None:
             async with sem:
@@ -700,7 +801,15 @@ class QuoteStreamer:
                 if q.price is None or q.price <= 0:
                     return
                 cur_q = self._latest_quotes.get(sym)
-                if cur_q is not None and cur_q.updated_at and q.updated_at and q.updated_at < cur_q.updated_at:
+                if (
+                    cur_q is not None
+                    and cur_q.prev_close is not None
+                    and cur_q.prev_close > 0
+                    and cur_q.updated_at
+                    and q.updated_at
+                    and q.updated_at < cur_q.updated_at
+                    and cur_q.session == q.session
+                ):
                     return
                 tick_ts = int(q.updated_at or time.time())
                 self._latest_quotes.set(sym, q)
@@ -744,8 +853,8 @@ class QuoteStreamer:
                         if (now - last_overnight_fb) >= 10.0 and (self._overnight_fb_task is None or self._overnight_fb_task.done()):
                             inc_wl = (now - last_wl_overnight) >= 15.0
                             self._overnight_fb_task = asyncio.create_task(
-                                self._poll_silent_overnight_symbols(include_watchlist=inc_wl),
-                                name="openview-streamer-overnight-fb",
+                                self._poll_silent_us_symbols(include_watchlist=inc_wl),
+                                name="openview-streamer-us-fb",
                             )
                             last_overnight_fb = time.monotonic()
                             if inc_wl:

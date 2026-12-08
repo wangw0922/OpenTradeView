@@ -8,7 +8,6 @@ import logging
 import random
 import string
 import time
-from datetime import datetime, timezone
 from typing import Any
 
 from websockets.asyncio.client import connect as async_ws_connect
@@ -65,7 +64,6 @@ class TvSpotProvider(MarketDataProvider):
     def _parse_series_bars(self, sym: str, interval: str, raw_points: list[Any]) -> list[BarModel]:
         by_ts: dict[int, BarModel] = {}
         align_step = ALIGN_STEP_SECONDS.get(interval)
-        is_macro = interval in ("1d", "1wk", "1mo")
         for pt in raw_points:
             vals = pt.get("v") if isinstance(pt, dict) else pt
             if not isinstance(vals, (list, tuple)) or len(vals) < 5:
@@ -78,12 +76,7 @@ class TvSpotProvider(MarketDataProvider):
             if align_step is not None:
                 ts_sec -= ts_sec % align_step
             vol = max(0.0, clean_float(vals[5], 0.0) or 0.0) if len(vals) >= 6 else 0.0
-            if is_macro:
-                # NY 17:00 (22:00/23:00 UTC) 归属次一自然交易日
-                trade_date = datetime.fromtimestamp(ts_sec + 4 * 3600, tz=timezone.utc).date().isoformat()
-                session = "futures"
-            else:
-                session, trade_date = classify_bar_session(sym, ts_sec, interval=interval)
+            session, trade_date = classify_bar_session(sym, ts_sec, interval=interval)
             by_ts[ts_sec] = BarModel(
                 ts=ts_sec,
                 open=o,
