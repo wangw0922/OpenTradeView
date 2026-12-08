@@ -515,3 +515,49 @@ def test_market_bars_merges_unflushed_live_overnight_bar_and_respects_rth(tmp_pa
         rth_resp = client.get("/api/bars", params={"symbol": "SOXL", "interval": "1m", "session_mode": "rth"})
         assert rth_resp.status_code == 200
         assert not any(b["ts"] == overnight_bar.ts for b in rth_resp.json()["bars"])
+
+
+def test_normalize_yahoo_tick_prefers_price_minus_change_over_stale_prev_quote():
+    prev_q = QuoteModel(symbol="SI=F", price=45.0, prev_close=44.1, updated_at=1764600000)
+    res = normalize_yahoo_tick(
+        {"id": "SI=F", "price": 46.12, "change": 1.058, "time": 1764700325000},
+        prev_quote=prev_q,
+    )
+    assert res is not None
+    q, _ts, _vol = res
+    assert abs((q.prev_close or 0.0) - 45.062) < 1e-3
+
+
+def test_api_quote_prefers_streamer_fresh_quote_and_seeds(tmp_path: Path):
+    db_file = str(tmp_path / "quote_route.db")
+
+    class _CountingProvider(DummyRealtimeProvider):
+        async def fetch_quote(self, symbol: str) -> QuoteModel:
+            self.quote_calls += 1
+            return QuoteModel(
+                symbol=symbol,
+                name=symbol,
+                price=self.price,
+                prev_close=self.price - 2.0,
+                change=2.0,
+                change_percent=1.01,
+                updated_at=1764700100,
+            )
+
+    provider = _CountingProvider(price=210.0)
+    app = create_app(db_path=db_file, provider=provider, enable_background_tasks=False)
+    with TestClient(app) as client:
+        # 1. streamer 中已有 30s 内新鲜报价时直接命中，不再穿透旧 REST
+        fresh_q = QuoteModel(symbol="SOXL", name="SOXL", price=35.67, prev_close=33.36, change=2.31, change_percent=6.92, session="overnight", session_label="夜盘", updated_at=1764700500)
+        app.state.streamer.seed_quote(fresh_q)
+        resp1 = client.get("/api/quote", params={"symbol": "SOXL"})
+        assert resp1.status_code == 200
+        assert resp1.json()["price"] == 35.67
+        assert provider.quote_calls == 0
+
+        # 2. 未缓存标的走 provider 并写回 streamer 缓存
+        resp2 = client.get("/api/quote", params={"symbol": "GC=F"})
+        assert resp2.status_code == 200
+        assert resp2.json()["price"] == 210.0
+        assert provider.quote_calls == 1
+        assert app.state.streamer.get_fresh_quote("GC=F") is not None

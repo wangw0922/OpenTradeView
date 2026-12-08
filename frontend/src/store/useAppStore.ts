@@ -553,11 +553,11 @@ export const useAppStore = create<AppState>((set, get) => {
         const sym = raw.trim().toUpperCase();
         if (!sym || now - (groupQuoteLastPrefetch.get(sym) ?? 0) < 60_000) continue;
         groupQuoteLastPrefetch.set(sym, now); candidates.push(sym);
-        if (candidates.length >= 40) break;
+        if (candidates.length >= 150) break;
       }
       if (candidates.length === 0) return;
       let cursor = 0;
-      await Promise.all(Array.from({ length: Math.min(4, candidates.length) }, async () => { while (cursor < candidates.length) { try { get().upsertQuote(await api.getQuote(candidates[cursor++])); } catch { /* ignore */ } } }));
+      await Promise.all(Array.from({ length: Math.min(6, candidates.length) }, async () => { while (cursor < candidates.length) { try { get().upsertQuote(await api.getQuote(candidates[cursor++])); } catch { /* ignore */ } } }));
     },
     addToWatchlist: async (symbol, name = "") => { const g = get().activeWatchlistGroupId; await api.addWatchlist(symbol, name, "自选", g && g !== "all" ? g : "default"); await get().loadWatchlist(); },
     removeFromWatchlist: async (symbol) => { await api.deleteWatchlist(symbol); set((s) => ({ watchlist: s.watchlist.filter((w) => w.symbol !== symbol) })); },
@@ -639,11 +639,18 @@ export const useAppStore = create<AppState>((set, get) => {
     setStreamStatus: (patch) => set((s) => ({ streamStatus: { ...s.streamStatus, ...patch } })),
     upsertQuote: (quote) => {
       const now = Date.now();
+      let accepted = false;
       set((s) => {
-        const prevPrice = s.quotes[quote.symbol]?.price, nextPrice = quote.price;
+        const existing = s.quotes[quote.symbol];
+        if (existing?.updated_at && quote.updated_at && quote.updated_at < existing.updated_at) {
+          return s;
+        }
+        accepted = true;
+        const prevPrice = existing?.price, nextPrice = quote.price;
         const nextDirections = prevPrice != null && nextPrice != null && prevPrice !== nextPrice ? { ...s.quoteDirections, [quote.symbol]: { dir: nextPrice > prevPrice ? ("up" as const) : ("down" as const), ts: now } } : s.quoteDirections;
         return { quotes: { ...s.quotes, [quote.symbol]: quote }, quoteDirections: nextDirections, streamStatus: { ...s.streamStatus, lastTickAt: now } };
       });
+      if (!accepted) return;
       const snap = get().paperSnapshot, price = quote.price;
       if (!snap || price === null || price <= 0) return;
       const hasActive = snap.positions.some((p) => p.symbol === quote.symbol) || snap.orders.some((o) => o.symbol === quote.symbol && o.status === "pending");

@@ -29,6 +29,7 @@ from app.sessions import ET_TZ, classify_us_equity_session, is_us_equity_symbol
 logger = logging.getLogger("openview.overnight")
 
 ROBINHOOD_HISTORICALS_URL = "https://api.robinhood.com/marketdata/historicals/"
+ROBINHOOD_QUOTES_URL = "https://api.robinhood.com/marketdata/quotes/"
 TV_WS_URL = "wss://data.tradingview.com/socket.io/websocket"
 _USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -56,6 +57,7 @@ OVERNIGHT_FETCH_SPECS: dict[str, tuple[str, str, str, int | None]] = {
 
 _RAW_CACHE: TTLCache[tuple[str, str, str], list[BarModel]] = TTLCache(maxsize=512, default_ttl=12.0)
 _BOATS_CACHE: TTLCache[tuple[str, int], list[BarModel]] = TTLCache(maxsize=512, default_ttl=20.0)
+_RH_QUOTES_CACHE: TTLCache[str, dict[str, Any]] = TTLCache(maxsize=1024, default_ttl=60.0)
 
 
 def to_robinhood_symbol(symbol: str) -> str:
@@ -505,3 +507,59 @@ async def fetch_watchlist_overnight_entries(
                 for bar in out_bars:
                     entries.append((sym, target_iv, bar))
     return entries
+
+
+async def fetch_robinhood_quotes_batch(symbols: list[str], chunk_size: int = 40) -> dict[str, dict[str, Any]]:
+    """批量获取美股在 Robinhood 的日盘收盘价、前收盘价与扩展盘参考价（60s TTL 缓存）。"""
+    out: dict[str, dict[str, Any]] = {}
+    to_fetch: list[str] = []
+    seen: set[str] = set()
+    for raw in symbols:
+        sym = raw.strip().upper()
+        if not sym or sym in seen or not is_us_equity_symbol(sym):
+            continue
+        seen.add(sym)
+        if (cached := _RH_QUOTES_CACHE.get(sym)) is not None:
+            out[sym] = cached
+        else:
+            to_fetch.append(sym)
+    if not to_fetch:
+        return out
+
+    client = get_http_client()
+    step = max(1, chunk_size)
+    for i in range(0, len(to_fetch), step):
+        chunk = to_fetch[i : i + step]
+        rh_to_orig: dict[str, list[str]] = {}
+        for orig in chunk:
+            rh_to_orig.setdefault(to_robinhood_symbol(orig), []).append(orig)
+        try:
+            resp = await client.get(
+                ROBINHOOD_QUOTES_URL,
+                params={"symbols": ",".join(rh_to_orig.keys())},
+                headers=_RH_HEADERS,
+                timeout=8.0,
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+        except Exception as exc:
+            logger.debug("Robinhood 批量基础报价拉取失败 (%d 标的): %s", len(chunk), exc)
+            continue
+
+        for item in payload.get("results") or []:
+            if not isinstance(item, dict):
+                continue
+            rh_sym = str(item.get("symbol") or "").strip().upper()
+            if not rh_sym:
+                continue
+            parsed = {
+                "last_trade_price": clean_float(item.get("last_trade_price")),
+                "previous_close": clean_float(item.get("adjusted_previous_close")) or clean_float(item.get("previous_close")),
+                "last_extended_hours_trade_price": clean_float(item.get("last_extended_hours_trade_price")),
+                "previous_close_date": item.get("previous_close_date"),
+                "updated_at": item.get("updated_at"),
+            }
+            for orig in rh_to_orig.get(rh_sym, [rh_sym]):
+                _RH_QUOTES_CACHE.set(orig, parsed)
+                out[orig] = parsed
+    return out

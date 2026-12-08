@@ -52,10 +52,16 @@ async def get_bars(
 
 @router.get("/quote", response_model=QuoteModel)
 async def get_quote(request: Request, symbol: str = Query(..., min_length=1, max_length=32)):
+    streamer = getattr(request.app.state, "streamer", None)
+    if streamer is not None and (fresh := streamer.get_fresh_quote(symbol, max_age_sec=30.0)) is not None:
+        return fresh
     try:
-        return await request.app.state.provider.fetch_quote(symbol)
+        quote = await request.app.state.provider.fetch_quote(symbol)
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"获取 {symbol} 实时报价失败: {exc}") from exc
+    if streamer is not None:
+        streamer.seed_quote(quote)
+    return quote
 
 
 @router.get("/summary/{symbol}")
