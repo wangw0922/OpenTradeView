@@ -24,8 +24,16 @@ from app.providers.overnight import (
 )
 from app.services.bar_store import BarStoreService
 from app.services.okx_live import OkxLiveClient, normalize_okx_ticker
+from app.services.tv_live import TvSpotLiveClient, normalize_tv_spot_tick
 from app.services.yahoo_live import YahooLiveClient, normalize_yahoo_tick
-from app.sessions import classify_bar_session, classify_us_equity_session, get_current_market_status, is_crypto_symbol, is_us_equity_symbol
+from app.sessions import (
+    classify_bar_session,
+    classify_us_equity_session,
+    get_current_market_status,
+    is_crypto_symbol,
+    is_tv_spot_symbol,
+    is_us_equity_symbol,
+)
 
 logger = logging.getLogger("openview.streamer")
 LIVE_RECORD_INTERVALS: tuple[str, ...] = ("1m", "2m", "3m", "5m", "10m", "15m", "30m", "1h")
@@ -89,6 +97,7 @@ class QuoteStreamer:
         self, provider: MarketDataProvider, bar_store: BarStoreService, poll_interval_sec: int = 5,
         enable_yahoo_ws: bool = False, bar_sync_interval_sec: int = 45, yahoo_client: YahooLiveClient | None = None,
         enable_okx_ws: bool = False, okx_client: OkxLiveClient | None = None,
+        enable_tv_ws: bool = False, tv_client: TvSpotLiveClient | None = None,
         throttle_sec: float = 0.15, flush_interval_sec: float = 0.2, reconnect_grace_sec: float = 3.0,
         db_path: str | None = None, record_watchlist: bool = False, persist_interval_sec: float = 5.0,
     ) -> None:
@@ -96,13 +105,15 @@ class QuoteStreamer:
         self.poll_interval_sec = max(1, poll_interval_sec)
         self.enable_yahoo_ws = bool(enable_yahoo_ws or yahoo_client is not None)
         self.enable_okx_ws = bool(enable_okx_ws or okx_client is not None)
+        self.enable_tv_ws = bool(enable_tv_ws or tv_client is not None)
         self.bar_sync_interval_sec, self.throttle_sec = max(10, bar_sync_interval_sec), max(0.0, throttle_sec)
         self.flush_interval_sec, self.reconnect_grace_sec = max(0.05, flush_interval_sec), max(0.0, reconnect_grace_sec)
         self.db_path = db_path or bar_store.db_path
         self.record_watchlist, self.persist_interval_sec = record_watchlist, max(0.2, persist_interval_sec)
         self._yahoo_client = yahoo_client if yahoo_client is not None else (YahooLiveClient() if self.enable_yahoo_ws else None)
         self._okx_client = okx_client if okx_client is not None else (OkxLiveClient() if self.enable_okx_ws else None)
-        self._stream_mode: str = "live" if (self.enable_yahoo_ws or self.enable_okx_ws) else "polling"
+        self._tv_client = tv_client if tv_client is not None else (TvSpotLiveClient() if self.enable_tv_ws else None)
+        self._stream_mode: str = "live" if (self.enable_yahoo_ws or self.enable_okx_ws or self.enable_tv_ws) else "polling"
         self._reconnecting_since: float | None = None
         self._clients: dict[WebSocket, dict[str, Any]] = {}
         self._symbol_clients: dict[str, set[WebSocket]] = {}
@@ -117,7 +128,7 @@ class QuoteStreamer:
         self._last_ws_tick_at: dict[str, float] = {}
         self._quote_cached_at: dict[str, float] = {}
         self._dirty_symbols: set[str] = set()
-        self._loop_task = self._yahoo_task = self._okx_task = self._flush_task = self._persist_task = None
+        self._loop_task = self._yahoo_task = self._okx_task = self._tv_task = self._flush_task = self._persist_task = None
         self._overnight_fb_task: asyncio.Task[None] | None = None
         self._non_us_fb_task: asyncio.Task[None] | None = None
         self._warmup_tasks: set[asyncio.Task[None]] = set()
@@ -144,10 +155,14 @@ class QuoteStreamer:
             self._quote_cached_at[sym] = time.monotonic()
 
     def _provider_label(self) -> str:
-        if (self.enable_yahoo_ws or self.enable_okx_ws) and self._stream_mode in ("live", "reconnecting"):
+        if (self.enable_yahoo_ws or self.enable_okx_ws or self.enable_tv_ws) and self._stream_mode in ("live", "reconnecting"):
             if self.enable_yahoo_ws and self.enable_okx_ws:
                 return "yahoo+okx_ws"
-            return "okx_ws" if self.enable_okx_ws else "yahoo_ws"
+            if self.enable_okx_ws:
+                return "okx_ws"
+            if self.enable_yahoo_ws:
+                return "yahoo_ws"
+            return "tv_ws"
         return "polling"
 
     def _build_status_payload(self) -> dict[str, Any]:
@@ -178,7 +193,9 @@ class QuoteStreamer:
             self._yahoo_task = asyncio.create_task(self._yahoo_client.run(self._handle_yahoo_raw_message, self._handle_yahoo_status), name="openview-yahoo-live")
         if self.enable_okx_ws and self._okx_client is not None and (self._okx_task is None or self._okx_task.done()):
             self._okx_task = asyncio.create_task(self._okx_client.run(self._handle_okx_raw_tick, self._handle_yahoo_status), name="openview-okx-live")
-        if self.enable_yahoo_ws or self.enable_okx_ws:
+        if self.enable_tv_ws and self._tv_client is not None and (self._tv_task is None or self._tv_task.done()):
+            self._tv_task = asyncio.create_task(self._tv_client.run(self._handle_tv_raw_tick, self._handle_yahoo_status), name="openview-tv-live")
+        if self.enable_yahoo_ws or self.enable_okx_ws or self.enable_tv_ws:
             if self._flush_task is None or self._flush_task.done():
                 self._flush_task = asyncio.create_task(self._flush_loop(), name="openview-streamer-flush")
             if self._persist_task is None or self._persist_task.done():
@@ -190,10 +207,13 @@ class QuoteStreamer:
             await self._yahoo_client.stop()
         if self._okx_client is not None:
             await self._okx_client.stop()
+        if self._tv_client is not None:
+            await self._tv_client.stop()
         for task in (
             self._loop_task,
             self._yahoo_task,
             self._okx_task,
+            self._tv_task,
             self._flush_task,
             self._persist_task,
             self._overnight_fb_task,
@@ -232,9 +252,14 @@ class QuoteStreamer:
         if self.enable_okx_ws and self._okx_client is not None:
             okx_syms = {s for s in all_syms if is_crypto_symbol(s)}
             self._okx_client.set_subscriptions(okx_syms)
-            yahoo_syms = all_syms - okx_syms
         else:
-            yahoo_syms = all_syms
+            okx_syms = set()
+        if self.enable_tv_ws and self._tv_client is not None:
+            tv_syms = {s for s in all_syms if is_tv_spot_symbol(s)}
+            self._tv_client.set_subscriptions(tv_syms)
+        else:
+            tv_syms = set()
+        yahoo_syms = all_syms - okx_syms - tv_syms
         if self.enable_yahoo_ws and self._yahoo_client is not None:
             self._yahoo_client.set_subscriptions(yahoo_syms)
 
@@ -429,6 +454,16 @@ class QuoteStreamer:
                 volume_delta = vol_24h - prev_rec[1]
             self._last_day_volume[sym] = ("okx_24h", vol_24h)
         await self._ingest_live_tick(quote, tick_ts, volume_delta, prev_quote=prev_quote)
+
+    async def _handle_tv_raw_tick(self, orig_symbol: str, raw: dict[str, Any]) -> None:
+        sym_hint = orig_symbol.strip().upper()
+        prev_quote = self._latest_quotes.get(sym_hint) if sym_hint else None
+        normalized = normalize_tv_spot_tick(raw, sym_hint, prev_quote=prev_quote)
+        if normalized is None:
+            return
+        quote, tick_ts, _ = normalized
+        self._last_ws_tick_at[quote.symbol] = time.monotonic()
+        await self._ingest_live_tick(quote, tick_ts, 0.0, prev_quote=prev_quote)
 
     async def flush_persisted_bars(self) -> int:
         if not self._pending_persist:
@@ -640,7 +675,7 @@ class QuoteStreamer:
 
     async def _poll_silent_non_us_symbols(self) -> None:
         """每 15s 刷新未获 WS 推流的非美股/非加密标的（COMEX 期货、外汇、指数），并同步更新活跃图表柱。"""
-        if not (self.enable_yahoo_ws or self.enable_okx_ws) or not self._clients:
+        if not (self.enable_yahoo_ws or self.enable_okx_ws or self.enable_tv_ws) or not self._clients:
             return
         now_mono = time.monotonic()
         silent_syms = sorted(
@@ -697,7 +732,7 @@ class QuoteStreamer:
                 if self.record_watchlist and (now - last_wl_reload) >= 60.0:
                     await asyncio.to_thread(self.reload_watchlist_symbols)
                     last_wl_reload = now
-                if self.enable_yahoo_ws or self.enable_okx_ws:
+                if self.enable_yahoo_ws or self.enable_okx_ws or self.enable_tv_ws:
                     if self._reconnecting_since is not None and (now - self._reconnecting_since) >= self.reconnect_grace_sec:
                         await self._set_mode("polling")
                         await self._tick_once()

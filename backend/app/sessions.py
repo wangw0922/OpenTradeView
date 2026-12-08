@@ -11,6 +11,16 @@ SessionType = Literal["overnight", "pre", "regular", "post", "maintenance", "clo
 
 CRYPTO_SWAP_SUFFIXES = ("-USDT-SWAP", "-USD-SWAP", "-USDC-SWAP")
 CRYPTO_SUFFIXES = ("-USD", "-USDT", "-USDC", "-BTC", "-ETH", "-EUR", *CRYPTO_SWAP_SUFFIXES)
+TV_SPOT_SYMBOL_MAP: dict[str, tuple[str, str, str]] = {
+    "XAUUSD": ("TVC:GOLD", "现货黄金 / 国际金价 (GOLD)", "USD"),
+    "GOLD": ("TVC:GOLD", "现货黄金 / 国际金价 (GOLD)", "USD"),
+    "XAUUSD=X": ("TVC:GOLD", "现货黄金 / 国际金价 (GOLD)", "USD"),
+    "XAGUSD": ("TVC:SILVER", "现货白银 / 国际银价 (SILVER)", "USD"),
+    "SILVER": ("TVC:SILVER", "现货白银 / 国际银价 (SILVER)", "USD"),
+    "XAGUSD=X": ("TVC:SILVER", "现货白银 / 国际银价 (SILVER)", "USD"),
+    "XPTUSD": ("TVC:PLATINUM", "现货铂金 (PLATINUM)", "USD"),
+    "XPDUSD": ("TVC:PALLADIUM", "现货钯金 (PALLADIUM)", "USD"),
+}
 NON_US_EXCHANGE_SUFFIXES = (
     ".HK", ".SS", ".SZ", ".BJ", ".TW", ".TWO", ".KS", ".KQ", ".T",
     ".L", ".DE", ".F", ".PA", ".AS", ".BR", ".SW", ".MI", ".MC",
@@ -19,15 +29,25 @@ NON_US_EXCHANGE_SUFFIXES = (
 
 
 def detect_market_type(symbol: str) -> MarketType:
-    """根据 Yahoo 标的代码后缀识别市场类别。"""
+    """根据标的代码前缀/后缀识别市场类别。"""
     upper = symbol.strip().upper()
-    if upper.endswith("=F"):
+    if upper in TV_SPOT_SYMBOL_MAP or upper.endswith("=F"):
         return "futures"
     if upper.endswith("=X"):
         return "forex"
     if any(upper.endswith(suffix) for suffix in CRYPTO_SUFFIXES):
         return "crypto"
     return "us_equity"
+
+
+def is_tv_spot_symbol(symbol: str) -> bool:
+    return symbol.strip().upper() in TV_SPOT_SYMBOL_MAP
+
+
+def to_tv_spot_symbol(symbol: str) -> str:
+    upper = symbol.strip().upper()
+    entry = TV_SPOT_SYMBOL_MAP.get(upper)
+    return entry[0] if entry else upper
 
 
 def is_us_equity_symbol(symbol: str) -> bool:
