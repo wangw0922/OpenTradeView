@@ -6,7 +6,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 
 from app.core.timeframes import VALID_INTERVAL_PATTERN
 from app.models import BarModel, BarsResponse, FundamentalsResponse, MarketEventModel, QuoteModel, SearchResultModel
-from app.sessions import is_us_equity_symbol
+from app.sessions import get_current_market_status, is_us_equity_symbol
 
 router = APIRouter(prefix="/api", tags=["market"])
 
@@ -52,18 +52,41 @@ async def get_bars(
 
 @router.get("/quote", response_model=QuoteModel)
 async def get_quote(request: Request, symbol: str = Query(..., min_length=1, max_length=32)):
+    streamer = getattr(request.app.state, "streamer", None)
+    if streamer is not None and (fresh := streamer.get_fresh_quote(symbol, max_age_sec=30.0)) is not None:
+        return fresh
     try:
-        return await request.app.state.provider.fetch_quote(symbol)
+        quote = await request.app.state.provider.fetch_quote(symbol)
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"获取 {symbol} 实时报价失败: {exc}") from exc
+    if streamer is not None:
+        streamer.seed_quote(quote)
+    return quote
 
 
 @router.get("/summary/{symbol}")
 async def get_summary(request: Request, symbol: str):
     try:
-        return await request.app.state.provider.fetch_summary(symbol)
+        summary = await request.app.state.provider.fetch_summary(symbol)
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"获取 {symbol} 基本面摘要失败: {exc}") from exc
+    if not isinstance(summary, dict):
+        return summary
+    out = dict(summary)
+    status = get_current_market_status(symbol)
+    out["session"] = status["session"]
+    out["session_label"] = status["session_label"]
+    streamer = getattr(request.app.state, "streamer", None)
+    if streamer is not None and (fresh := streamer.get_fresh_quote(symbol, max_age_sec=120.0)) is not None and fresh.price is not None:
+        out["price"] = fresh.price
+        out["prev_close"] = fresh.prev_close
+        out["session"] = fresh.session
+        out["session_label"] = fresh.session_label
+        if out.get("day_high") is not None and fresh.price > out["day_high"]:
+            out["day_high"] = fresh.price
+        if out.get("day_low") is not None and fresh.price < out["day_low"]:
+            out["day_low"] = fresh.price
+    return out
 
 
 @router.get("/events/{symbol}", response_model=list[MarketEventModel])

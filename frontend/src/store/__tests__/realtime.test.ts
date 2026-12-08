@@ -30,6 +30,11 @@ describe("实时行情状态与增量 K 线 Store", () => {
     store.upsertQuote({ ...baseQuote, price: 94980, updated_at: 1764700002 });
     expect(useAppStore.getState().quoteDirections["BTC-USD"]?.dir).toBe("down");
     expect(useAppStore.getState().streamStatus.lastTickAt).toBeGreaterThan(0);
+
+    // 时间戳更旧的 REST 预取或滞后推送不应覆盖当前最新实时报价
+    store.upsertQuote({ ...baseQuote, price: 91000, updated_at: 1764699999 });
+    expect(useAppStore.getState().quotes["BTC-USD"]?.price).toBe(94980);
+    expect(useAppStore.getState().quotes["BTC-USD"]?.updated_at).toBe(1764700002);
   });
 
   it("upsertLiveBar 支持同时间戳原地更新与新周期柱追加并遵守 RTH 过滤", () => {

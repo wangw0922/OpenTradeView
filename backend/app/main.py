@@ -61,6 +61,7 @@ def create_app(
         poll_interval_sec=settings.openview_stream_interval_sec,
         enable_yahoo_ws=settings.openview_enable_yahoo_ws and has_yahoo,
         enable_okx_ws=settings.openview_enable_okx_ws and has_okx,
+        enable_tv_ws=has_yahoo,
         bar_sync_interval_sec=settings.openview_bar_sync_interval_sec,
         db_path=effective_db_path,
         record_watchlist=bg_enabled,

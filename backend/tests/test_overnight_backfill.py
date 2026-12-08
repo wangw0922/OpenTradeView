@@ -9,6 +9,7 @@ import pytest
 from app.db import get_db, init_db
 from app.models import BarModel
 from app.providers.base import MarketDataProvider
+from app.providers.yahoo import YahooProvider
 from app.providers.overnight import (
     _BOATS_CACHE,
     _RAW_CACHE,
@@ -24,6 +25,7 @@ from app.providers.overnight import (
 )
 from app.services.archiver import BackgroundArchiver
 from app.services.bar_store import BarStoreService
+from app.services.streamer import QuoteStreamer
 
 ET = ZoneInfo("America/New_York")
 
@@ -401,6 +403,11 @@ async def test_streamer_overnight_fallback_pushes_silent_us_equity(tmp_path, mon
         return {"SOXL": rh_15s}
 
     monkeypatch.setattr(st_mod, "fetch_overnight_batch_raw", _fake_rh_batch)
+
+    async def _empty_rh_quotes(syms, **kwargs):
+        return {}
+
+    monkeypatch.setattr(st_mod, "fetch_robinhood_quotes_batch", _empty_rh_quotes)
     await qs._poll_silent_overnight_symbols()
 
     q_after = qs._latest_quotes.get("SOXL")
@@ -448,3 +455,454 @@ async def test_archiver_sync_active_non_us_markets(tmp_path):
     bars_15m, _ = store.read_cached_bars("CL=F", "15m", "eth", limit=10)
     assert len(bars_2m) == 2
     assert len(bars_15m) == 1
+
+
+@pytest.mark.asyncio
+async def test_streamer_overnight_fallback_updates_watchlist_and_uses_rh_reg_close(tmp_path, monkeypatch):
+    from app.models import QuoteModel
+    from app.services import streamer as st_mod
+    from app.services.streamer import QuoteStreamer
+
+    db_path = str(tmp_path / "ov_wl.db")
+    init_db(db_path)
+    store = BarStoreService(provider=_NoopProvider(), db_path=db_path)
+    qs = QuoteStreamer(provider=_NoopProvider(), bar_store=store, enable_yahoo_ws=True, db_path=db_path)
+
+    now_night = int(datetime(2026, 12, 6, 21, 10, 0, tzinfo=ET).timestamp())
+    monkeypatch.setattr(st_mod.time, "time", lambda: float(now_night))
+    monkeypatch.setattr(st_mod.settings, "openview_enable_overnight_backfill", True)
+
+    # 预先写入带有跨日旧昨收(40.0)的报价，应被 Robinhood last_trade_price(33.35) 覆盖
+    qs._latest_quotes.set("SOXL", QuoteModel(symbol="SOXL", price=33.35, prev_close=40.0, session="post", session_label="盘后", updated_at=now_night - 3600))
+    sent_payloads: list[dict] = []
+
+    class _FakeWS:
+        async def send_text(self, text: str):
+            sent_payloads.append(json.loads(text))
+
+    fake_ws = _FakeWS()
+    qs._clients[fake_ws] = {"symbols": {"SOXL", "QQQ"}, "active_panes": {("SOXL", "5m")}}
+    qs._symbol_clients["SOXL"] = {fake_ws}
+    qs._symbol_clients["QQQ"] = {fake_ws}
+    qs._pair_clients[("SOXL", "5m")] = {fake_ws}
+
+    async def _fake_rh_batch(syms, **kwargs):
+        assert {"SOXL", "QQQ"}.issubset(set(syms))
+        return {
+            "SOXL": [BarModel(ts=now_night - 15, open=35.5, high=35.7, low=35.4, close=35.67, volume=100, session="overnight", trade_date="2026-12-07")],
+            "QQQ": [BarModel(ts=now_night - 15, open=649.0, high=649.3, low=648.9, close=649.14, volume=200, session="overnight", trade_date="2026-12-07")],
+        }
+
+    async def _fake_rh_quotes(syms, **kwargs):
+        return {
+            "SOXL": {"last_trade_price": 33.35, "previous_close": 38.20},
+            "QQQ": {"last_trade_price": 644.16, "previous_close": 654.41},
+        }
+
+    monkeypatch.setattr(st_mod, "fetch_overnight_batch_raw", _fake_rh_batch)
+    monkeypatch.setattr(st_mod, "fetch_robinhood_quotes_batch", _fake_rh_quotes)
+
+    await qs._poll_silent_overnight_symbols(include_watchlist=True)
+
+    soxl_q = qs._latest_quotes.get("SOXL")
+    qqq_q = qs._latest_quotes.get("QQQ")
+    assert soxl_q is not None and soxl_q.price == 35.67 and soxl_q.prev_close == 33.35
+    assert soxl_q.change_percent is not None and soxl_q.change_percent > 6.5
+    assert qqq_q is not None and qqq_q.price == 649.14 and qqq_q.prev_close == 644.16
+    assert any(p.get("type") == "quote" and p["data"]["symbol"] == "QQQ" for p in sent_payloads)
+    assert any(p.get("type") == "bar" and p["symbol"] == "SOXL" for p in sent_payloads)
+
+
+@pytest.mark.asyncio
+async def test_yahoo_v8_quote_si_f_snxx_post_and_soxl_overnight(monkeypatch):
+    from app.providers import overnight as ov_mod
+    from app.providers import yahoo as yh_mod
+    from app.providers.yahoo import YahooProvider
+
+    ov_mod._RAW_CACHE.clear()
+    now_night = int(datetime(2026, 12, 7, 21, 5, 0, tzinfo=ET).timestamp())  # 美东 21:05 夜盘
+    reg_ts = int(datetime(2026, 12, 7, 16, 0, 0, tzinfo=ET).timestamp())
+    post_ts = int(datetime(2026, 12, 7, 19, 59, 0, tzinfo=ET).timestamp())
+
+    monkeypatch.setattr(yh_mod.time, "time", lambda: float(now_night))
+
+    class _Resp:
+        def __init__(self, body: dict):
+            self._body = body
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self._body
+
+    class _FakeHttp:
+        async def get(self, url: str, params=None, headers=None, timeout=8.0):
+            sym = url.rsplit("/", 1)[-1]
+            if sym == "SI=F":
+                return _Resp({
+                    "chart": {
+                        "result": [{
+                            "meta": {
+                                "symbol": "SI=F",
+                                "regularMarketPrice": 46.07,
+                                "regularMarketTime": now_night - 300,
+                                "previousClose": 45.062,
+                                "shortName": "Silver Mar 27",
+                                "currency": "USD",
+                            },
+                            "timestamp": [now_night - 60],
+                            "indicators": {"quote": [{"close": [46.12]}]},
+                        }]
+                    }
+                })
+            if sym == "SNXX":
+                return _Resp({
+                    "chart": {
+                        "result": [{
+                            "meta": {
+                                "symbol": "SNXX",
+                                "regularMarketPrice": 2.10,
+                                "regularMarketTime": reg_ts,
+                                "previousClose": 2.70,
+                                "shortName": "Tradr 2X Long SNDK Daily ETF",
+                                "currency": "USD",
+                            },
+                            "timestamp": [post_ts],
+                            "indicators": {"quote": [{"close": [2.05]}]},
+                        }]
+                    }
+                })
+            return _Resp({
+                "chart": {
+                    "result": [{
+                        "meta": {
+                            "symbol": "SOXL",
+                            "regularMarketPrice": 33.36,
+                            "regularMarketTime": reg_ts,
+                            "previousClose": 38.20,
+                            "shortName": "Direxion Daily Semi Bull",
+                            "currency": "USD",
+                        },
+                        "timestamp": [post_ts],
+                        "indicators": {"quote": [{"close": [33.20]}]},
+                    }]
+                }
+            })
+
+    async def _fake_rh(syms, **kwargs):
+        if syms[0] == "SOXL":
+            return {"SOXL": [BarModel(ts=now_night - 15, open=35.6, high=35.7, low=35.5, close=35.67, volume=50, session="overnight", trade_date="2026-12-08")]}
+        return {}
+
+    monkeypatch.setattr(yh_mod, "get_http_client", lambda: _FakeHttp())
+    monkeypatch.setattr(yh_mod, "fetch_overnight_batch_raw", _fake_rh)
+
+    prov = YahooProvider(enable_overnight_backfill=True)
+    q_si = await prov.fetch_quote("SI=F")
+    assert q_si.price == 46.12
+    assert q_si.prev_close == 45.062
+    assert abs((q_si.change_percent or 0.0) - ((46.12 - 45.062) / 45.062) * 100.0) < 0.01
+
+    q_snxx = await prov.fetch_quote("SNXX")
+    assert q_snxx.price == 2.05
+    assert q_snxx.prev_close == 2.10
+    assert q_snxx.session == "post" and q_snxx.session_label == "盘后"
+
+    q_soxl = await prov.fetch_quote("SOXL")
+    assert q_soxl.price == 35.67
+    assert q_soxl.prev_close == 33.36
+    assert q_soxl.session == "overnight" and q_soxl.session_label == "夜盘"
+
+
+@pytest.mark.asyncio
+async def test_streamer_poll_silent_non_us_symbols_updates_futures_quote_and_bar(tmp_path):
+    from app.models import QuoteModel
+    from app.services.streamer import QuoteStreamer
+
+    class _FutProvider(_NoopProvider):
+        async def fetch_quote(self, symbol: str):
+            return QuoteModel(
+                symbol=symbol,
+                name="COMEX 黄金期货",
+                price=3812.5,
+                prev_close=3784.8,
+                change=27.7,
+                change_percent=0.73,
+                market_type="futures",
+                session="futures",
+                session_label="连续交易",
+                updated_at=1796710200,
+            )
+
+    db_path = str(tmp_path / "fut_stream.db")
+    init_db(db_path)
+    prov = _FutProvider()
+    store = BarStoreService(provider=prov, db_path=db_path)
+    qs = QuoteStreamer(provider=prov, bar_store=store, enable_yahoo_ws=True, db_path=db_path)
+
+    sent: list[dict] = []
+
+    class _FakeWS:
+        async def send_text(self, text: str):
+            sent.append(json.loads(text))
+
+    ws = _FakeWS()
+    qs._clients[ws] = {"symbols": {"GC=F", "SOXL", "BTC-USD"}, "active_panes": {("GC=F", "5m")}}
+    qs._symbol_clients["GC=F"] = {ws}
+    qs._symbol_clients["SOXL"] = {ws}
+    qs._symbol_clients["BTC-USD"] = {ws}
+    qs._pair_clients[("GC=F", "5m")] = {ws}
+
+    await qs._poll_silent_non_us_symbols()
+
+    q_gc = qs._latest_quotes.get("GC=F")
+    b_gc = qs._latest_bars.get(("GC=F", "5m"))
+    assert q_gc is not None and q_gc.price == 3812.5 and q_gc.prev_close == 3784.8
+    assert b_gc is not None and b_gc.close == 3812.5 and b_gc.ts == 1796710200
+    assert any(p.get("type") == "quote" and p["data"]["symbol"] == "GC=F" for p in sent)
+    assert any(p.get("type") == "bar" and p["symbol"] == "GC=F" and p["bar"]["close"] == 3812.5 for p in sent)
+
+
+@pytest.mark.asyncio
+async def test_yahoo_v8_quote_open_0932_does_not_zero_change_and_weekend_shows_closed(monkeypatch):
+    from app.providers import yahoo as yahoo_mod
+
+    prov = YahooProvider(enable_overnight_backfill=False)
+    ts_open_0932 = int(datetime(2026, 12, 7, 9, 32, tzinfo=ET).timestamp())
+    ts_reg_lag = int(datetime(2026, 12, 7, 9, 30, tzinfo=ET).timestamp())
+    ts_sat_noon = int(datetime(2026, 12, 12, 12, 0, tzinfo=ET).timestamp())
+    ts_fri_post = int(datetime(2026, 12, 11, 17, 15, tzinfo=ET).timestamp())
+    ts_fri_close = int(datetime(2026, 12, 11, 16, 0, tzinfo=ET).timestamp())
+
+    fake_payload: dict = {}
+
+    class _Resp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return fake_payload
+
+    class _FakeHttp:
+        async def get(self, url, params=None, headers=None, timeout=8.0):
+            return _Resp()
+
+    monkeypatch.setattr(yahoo_mod, "get_http_client", lambda: _FakeHttp())
+
+    # 场景 1：美东周一 09:32 开盘瞬间，1m 柱比 regularMarketTime 新 > 60s，prev_close 必须保持昨收 previousClose，不能错用 reg_px 导致归零
+    monkeypatch.setattr(yahoo_mod.time, "time", lambda: ts_open_0932)
+    fake_payload = {
+        "chart": {
+            "result": [
+                {
+                    "meta": {
+                        "regularMarketPrice": 102.0,
+                        "regularMarketTime": ts_reg_lag,
+                        "previousClose": 100.0,
+                        "shortName": "NVIDIA Corp",
+                        "currency": "USD",
+                    },
+                    "timestamp": [ts_open_0932],
+                    "indicators": {"quote": [{"close": [103.5]}]},
+                }
+            ]
+        }
+    }
+    q_open = await prov._fetch_v8_chart_quote("NVDA")
+    assert q_open is not None
+    assert q_open.price == 103.5
+    assert q_open.prev_close == 100.0
+    assert q_open.change == pytest.approx(3.5)
+    assert q_open.session == "regular"
+
+    # 场景 2：周六休市时，即使最后 1m 柱来自周五盘后，session 也必须显示 closed（休市）
+    monkeypatch.setattr(yahoo_mod.time, "time", lambda: ts_sat_noon)
+    fake_payload = {
+        "chart": {
+            "result": [
+                {
+                    "meta": {
+                        "regularMarketPrice": 2.10,
+                        "regularMarketTime": ts_fri_close,
+                        "previousClose": 2.00,
+                        "shortName": "Tradr 2X Long SNDK Daily ETF",
+                        "currency": "USD",
+                    },
+                    "timestamp": [ts_fri_post],
+                    "indicators": {"quote": [{"close": [2.05]}]},
+                }
+            ]
+        }
+    }
+    q_wknd = await prov._fetch_v8_chart_quote("SNXX")
+    assert q_wknd is not None
+    assert q_wknd.price == 2.05
+    assert q_wknd.prev_close == 2.10
+    assert q_wknd.session == "closed"
+    assert q_wknd.session_label == "休市"
+
+
+@pytest.mark.asyncio
+async def test_streamer_polls_silent_us_premarket_and_avoids_cold_start_null_prev_close(tmp_path, monkeypatch):
+    from app.models import QuoteModel
+    from app.services import streamer as streamer_mod
+
+    ts_pre_0610 = int(datetime(2026, 12, 7, 6, 10, tzinfo=ET).timestamp())
+    monkeypatch.setattr(streamer_mod.time, "time", lambda: ts_pre_0610)
+
+    fetched_quotes: list[str] = []
+
+    class _PreProvider(_NoopProvider):
+        async def fetch_bars(self, symbol: str, interval: str, period: str | None = None):
+            return [BarModel(ts=ts_pre_0610 - 300, open=34.0, high=35.0, low=33.8, close=34.5, volume=100, session="pre", trade_date="2026-12-07")]
+
+        async def fetch_quote(self, symbol: str):
+            fetched_quotes.append(symbol)
+            return QuoteModel(
+                symbol=symbol,
+                name=symbol,
+                price=35.2,
+                prev_close=33.35,
+                change=1.85,
+                change_percent=5.55,
+                market_type="us_equity",
+                session="pre",
+                session_label="盘前",
+                updated_at=ts_pre_0610,
+            )
+
+    db_path = str(tmp_path / "us_pre.db")
+    init_db(db_path)
+    prov = _PreProvider()
+    store = BarStoreService(provider=prov, db_path=db_path)
+    qs = QuoteStreamer(provider=prov, bar_store=store, enable_yahoo_ws=True, db_path=db_path)
+
+    sent: list[dict] = []
+
+    class _FakeWS:
+        async def send_text(self, text: str):
+            sent.append(json.loads(text))
+
+    ws = _FakeWS()
+    qs._clients[ws] = {"symbols": {"SOXL", "SNXX"}, "active_panes": {("SOXL", "5m")}}
+    qs._symbol_clients["SOXL"] = {ws}
+    qs._symbol_clients["SNXX"] = {ws}
+    qs._pair_clients[("SOXL", "5m")] = {ws}
+
+    # 验证冷启动先拉 K 线时不写入 prev_close=None 的残缺报价污染缓存
+    await qs._fetch_and_broadcast([], [("SOXL", "5m")], refresh_bars=False)
+    assert qs._latest_quotes.get("SOXL") is None
+    qs.seed_quote(QuoteModel(symbol="NVDA", name="NVDA", price=100.0, prev_close=None, updated_at=ts_pre_0610))
+    assert qs.get_fresh_quote("NVDA", max_age_sec=30.0) is None
+
+    # 验证盘前时段能同时刷新静默活跃美股与静默自选美股
+    await qs._poll_silent_us_symbols(include_watchlist=True)
+    assert set(fetched_quotes) == {"SOXL", "SNXX"}
+    assert qs.get_fresh_quote("SOXL", max_age_sec=30.0) is not None
+    assert qs._latest_quotes.get("SNXX") is not None and qs._latest_quotes.get("SNXX").prev_close == 33.35
+    assert any(p.get("type") == "bar" and p["symbol"] == "SOXL" and p["bar"]["close"] == 35.2 for p in sent)
+
+
+@pytest.mark.asyncio
+async def test_streamer_non_us_skips_closed_and_rotates_over_25_and_summary_overlays_live(tmp_path, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from app.models import QuoteModel
+    from app.routers.market import router as market_router
+    from app.services import streamer as streamer_mod
+
+    # 2026-12-06 周日 18:10 ET：期货已于 18:00 ET 开市，东京(08:10)/香港(07:10)/美股指数全部休市
+    ts_sun_1810 = int(datetime(2026, 12, 6, 18, 10, tzinfo=ET).timestamp())
+    monkeypatch.setattr(streamer_mod.time, "time", lambda: ts_sun_1810)
+
+    polled: list[str] = []
+
+    class _MixedProvider(_NoopProvider):
+        async def fetch_quote(self, symbol: str):
+            polled.append(symbol)
+            return QuoteModel(
+                symbol=symbol,
+                name=symbol,
+                price=100.5,
+                prev_close=100.0,
+                change=0.5,
+                change_percent=0.5,
+                market_type="futures",
+                session="futures",
+                session_label="连续交易",
+                updated_at=ts_sun_1810,
+            )
+
+        async def fetch_summary(self, symbol: str):
+            return {
+                "symbol": symbol,
+                "name": "现货黄金 / 国际金价 (GOLD)",
+                "exchange": "TVC",
+                "price": 3700.0,
+                "prev_close": 3690.0,
+                "day_high": 3710.0,
+                "day_low": 3685.0,
+                "market_type": "futures",
+                "session": "closed",
+                "session_label": "休市",
+            }
+
+    db_path = str(tmp_path / "non_us.db")
+    init_db(db_path)
+    prov = _MixedProvider()
+    store = BarStoreService(provider=prov, db_path=db_path)
+    qs = QuoteStreamer(provider=prov, bar_store=store, enable_yahoo_ws=True, db_path=db_path)
+
+    class _FakeWS:
+        async def send_text(self, text: str):
+            return None
+
+    ws = _FakeWS()
+    # 放入已缓存闭市的 2800.HK（字典序最靠前）与 ^N225，再加 27 个连续交易期货，验证跳过休市且两轮覆盖全 27 个
+    fut_syms = [f"C{i:02d}=F" for i in range(27)]
+    qs._clients[ws] = {"symbols": {"2800.HK", "^N225", *fut_syms}, "active_panes": set()}
+    for s in ["2800.HK", "^N225", *fut_syms]:
+        qs._symbol_clients[s] = {ws}
+    for closed_sym, closed_px in (("2800.HK", 21.5), ("^N225", 39000.0)):
+        qs._latest_quotes.set(
+            closed_sym,
+            QuoteModel(symbol=closed_sym, name=closed_sym, price=closed_px, prev_close=closed_px - 0.1, session="closed", session_label="休市", updated_at=ts_sun_1810 - 3600),
+        )
+
+    await qs._poll_silent_non_us_symbols()
+    assert "2800.HK" not in polled and "^N225" not in polled
+    assert len(polled) == 25
+    first_round = set(polled)
+
+    polled.clear()
+    await qs._poll_silent_non_us_symbols()
+    assert "2800.HK" not in polled and "^N225" not in polled
+    assert len(set(polled) | first_round) == 27
+
+    # 检验 /api/summary/{symbol} 自动叠加 streamer 实时报价与最高价
+    qs.seed_quote(
+        QuoteModel(
+            symbol="XAUUSD",
+            name="现货黄金",
+            price=3789.5,
+            prev_close=3780.0,
+            market_type="futures",
+            session="futures",
+            session_label="连续交易",
+            updated_at=ts_sun_1810,
+        )
+    )
+    app = FastAPI()
+    app.include_router(market_router)
+    app.state.provider = prov
+    app.state.streamer = qs
+    client = TestClient(app)
+    resp = client.get("/api/summary/XAUUSD")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["price"] == 3789.5
+    assert body["prev_close"] == 3780.0
+    assert body["day_high"] == 3789.5
+    assert body["session"] == "futures"

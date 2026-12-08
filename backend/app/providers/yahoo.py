@@ -23,10 +23,12 @@ from app.models import (
 from app.providers.base import MarketDataProvider
 from app.providers.overnight import (
     OVERNIGHT_FETCH_SPECS,
+    _RAW_CACHE,
+    fetch_overnight_batch_raw,
     fetch_symbol_overnight_bars,
     merge_bars_with_overnight,
 )
-from app.sessions import classify_bar_session, detect_market_type, get_current_market_status, is_us_equity_symbol
+from app.sessions import classify_bar_session, classify_us_equity_session, detect_market_type, get_current_market_status, is_us_equity_symbol
 
 
 def aggregate_bars_4h(symbol: str, hourly_bars: list[BarModel]) -> list[BarModel]:
@@ -76,6 +78,7 @@ class YahooProvider(MarketDataProvider):
             else enable_overnight_backfill
         )
         self._summary_cache: TTLCache[str, dict[str, Any]] = TTLCache(maxsize=256, default_ttl=600)
+        self._quote_cache: TTLCache[str, QuoteModel] = TTLCache(maxsize=512, default_ttl=5.0)
         self._search_cache: TTLCache[str, list[SearchResultModel]] = TTLCache(maxsize=256, default_ttl=300)
         self._events_cache: TTLCache[str, list[MarketEventModel]] = TTLCache(maxsize=256, default_ttl=1800)
         self._fundamentals_cache: TTLCache[str, FundamentalsResponse] = TTLCache(maxsize=128, default_ttl=3600)
@@ -159,13 +162,140 @@ class YahooProvider(MarketDataProvider):
         deep_period = "60d" if interval in ("2m", "5m", "10m", "15m", "30m") else "730d" if interval in ("1h", "2h", "4h", "6h", "12h") else "10y" if interval == "1d" else "max"
         return await self.fetch_bars(sym, interval, period=deep_period, _deep_overnight=True)
 
+    async def _fetch_v8_chart_quote(self, sym: str) -> QuoteModel | None:
+        """优先用 Yahoo v8 chart 接口提取准确昨收与最新盘前/盘后/夜盘报价，绕开 fast_info 偏差。"""
+        try:
+            resp = await get_http_client().get(
+                f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}",
+                params={"range": "1d", "interval": "1m", "includePrePost": "true"},
+                headers={"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"},
+                timeout=8.0,
+            )
+            resp.raise_for_status()
+            results = (resp.json().get("chart") or {}).get("result") or []
+            if not results:
+                return None
+            payload = results[0]
+            meta = payload.get("meta") or {}
+        except Exception:
+            return None
+
+        reg_px = clean_float(meta.get("regularMarketPrice"))
+        reg_ts = int(meta.get("regularMarketTime") or 0)
+        prev_close_meta = clean_float(meta.get("previousClose")) or clean_float(meta.get("chartPreviousClose"))
+        short_name = str(meta.get("shortName") or meta.get("longName") or sym)
+        currency = str(meta.get("currency") or "USD")
+
+        ts_list = payload.get("timestamp") or []
+        quote_cols = (payload.get("indicators") or {}).get("quote") or []
+        closes = (quote_cols[0].get("close") or []) if quote_cols and isinstance(quote_cols[0], dict) else []
+        last_1m_ts: int | None = None
+        last_1m_close: float | None = None
+        for idx in range(min(len(ts_list), len(closes)) - 1, -1, -1):
+            c_val = clean_float(closes[idx])
+            if c_val is not None and c_val > 0:
+                last_1m_ts = int(ts_list[idx])
+                last_1m_close = c_val
+                break
+
+        now_ts = int(time.time())
+        price: float | None = None
+        prev_close: float | None = prev_close_meta
+        updated_at = reg_ts if reg_ts > 0 else now_ts
+        status = get_current_market_status(sym, now_ts=now_ts)
+
+        if is_us_equity_symbol(sym):
+            cur_us_sess = classify_us_equity_session(now_ts)[0]
+            last_1m_sess = classify_us_equity_session(last_1m_ts)[0] if last_1m_ts is not None else None
+            latest_ov = None
+            if self.enable_overnight_backfill and cur_us_sess == "overnight":
+                cache_key = (sym, "15second", "hour")
+                raw_15s = _RAW_CACHE.get(cache_key)
+                if raw_15s is None:
+                    try:
+                        fetched = await fetch_overnight_batch_raw([sym], rh_interval="15second", span="hour", chunk_size=1)
+                        raw_15s = fetched.get(sym, [])
+                        _RAW_CACHE.set(cache_key, raw_15s)
+                    except Exception:
+                        raw_15s = []
+                if raw_15s and (now_ts - raw_15s[-1].ts) <= 1200:
+                    latest_ov = raw_15s[-1]
+
+            if latest_ov is not None:
+                price = latest_ov.close
+                prev_close = reg_px if (reg_px is not None and reg_px > 0) else prev_close_meta
+                updated_at = latest_ov.ts
+                status = get_current_market_status(sym, now_ts=latest_ov.ts)
+            elif (
+                last_1m_close is not None
+                and last_1m_ts is not None
+                and last_1m_ts > reg_ts + 60
+                and last_1m_sess in ("pre", "post", "overnight")
+            ):
+                price = last_1m_close
+                prev_close = reg_px if (reg_px is not None and reg_px > 0) else prev_close_meta
+                updated_at = last_1m_ts
+                status = get_current_market_status(sym, now_ts=now_ts if cur_us_sess == "closed" else last_1m_ts)
+            else:
+                if (
+                    last_1m_close is not None
+                    and last_1m_ts is not None
+                    and last_1m_ts > reg_ts + 60
+                    and last_1m_sess == "regular"
+                ):
+                    price = last_1m_close
+                    updated_at = last_1m_ts
+                else:
+                    price = reg_px if reg_px is not None else last_1m_close
+                    updated_at = reg_ts if reg_ts > 0 else (last_1m_ts or now_ts)
+                prev_close = prev_close_meta
+                if cur_us_sess == "closed":
+                    status = get_current_market_status(sym, now_ts=now_ts)
+                elif cur_us_sess == "overnight" and reg_ts > 0:
+                    status = get_current_market_status(sym, now_ts=reg_ts)
+        else:
+            if last_1m_close is not None and last_1m_ts is not None and last_1m_ts >= reg_ts:
+                price = last_1m_close
+                updated_at = last_1m_ts
+            else:
+                price = reg_px if reg_px is not None else last_1m_close
+                updated_at = reg_ts if reg_ts > 0 else (last_1m_ts or now_ts)
+            prev_close = prev_close_meta
+
+        if price is None:
+            return None
+        change = (price - prev_close) if (prev_close is not None and prev_close > 0) else None
+        change_pct = ((change / prev_close) * 100.0) if (change is not None and prev_close and prev_close > 0) else None
+        return QuoteModel(
+            symbol=sym,
+            name=short_name,
+            price=price,
+            prev_close=prev_close,
+            change=change,
+            change_percent=change_pct,
+            market_type=status["market_type"],
+            session=status["session"],
+            session_label=status["session_label"],
+            currency=currency,
+            updated_at=updated_at,
+        )
+
     async def fetch_quote(self, symbol: str) -> QuoteModel:
         sym = symbol.strip().upper()
+        if (cached := self._quote_cache.get(sym)) is not None:
+            return cached
+
+        async with self._sem:
+            v8_quote = await self._fetch_v8_chart_quote(sym)
+        if v8_quote is not None:
+            self._quote_cache.set(sym, v8_quote)
+            return v8_quote
 
         def _sync_quote() -> QuoteModel:
             ticker = yf.Ticker(sym)
             fast = ticker.fast_info
-            price, prev_close = clean_float(getattr(fast, "last_price", None)), clean_float(getattr(fast, "previous_close", None))
+            price = clean_float(getattr(fast, "last_price", None))
+            prev_close = clean_float(getattr(fast, "regular_market_previous_close", None)) or clean_float(getattr(fast, "previous_close", None))
             if price is None and (df := ticker.history(period="5d", interval="1m", prepost=True, actions=False)) is not None and not df.empty:
                 price = clean_float(df["Close"].dropna().iloc[-1])
             change = (price - prev_close) if (price is not None and prev_close) else None
@@ -174,7 +304,9 @@ class YahooProvider(MarketDataProvider):
             return QuoteModel(symbol=sym, name=sym, price=price, prev_close=prev_close, change=change, change_percent=change_pct, market_type=status["market_type"], session=status["session"], session_label=status["session_label"], currency=str(getattr(fast, "currency", None) or "USD"), updated_at=int(time.time()))
 
         async with self._sem:
-            return await asyncio.to_thread(_sync_quote)
+            fallback_quote = await asyncio.to_thread(_sync_quote)
+        self._quote_cache.set(sym, fallback_quote)
+        return fallback_quote
 
     async def search_symbols(self, query: str) -> list[SearchResultModel]:
         q = query.strip()
@@ -222,7 +354,7 @@ class YahooProvider(MarketDataProvider):
                 "sector": info.get("sector") or "", "industry": info.get("industry") or "",
                 "currency": getattr(fast, "currency", None) or info.get("currency") or "USD",
                 "price": getattr(fast, "last_price", None) or info.get("regularMarketPrice"),
-                "prev_close": getattr(fast, "previous_close", None) or info.get("previousClose"),
+                "prev_close": getattr(fast, "regular_market_previous_close", None) or info.get("regularMarketPreviousClose") or getattr(fast, "previous_close", None) or info.get("previousClose"),
                 "day_high": getattr(fast, "day_high", None) or info.get("dayHigh"),
                 "day_low": getattr(fast, "day_low", None) or info.get("dayLow"),
                 "year_high": getattr(fast, "year_high", None) or info.get("fiftyTwoWeekHigh"),

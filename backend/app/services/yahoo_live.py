@@ -53,10 +53,10 @@ def normalize_yahoo_tick(raw: dict[str, Any], prev_quote: QuoteModel | None = No
 
     prev_close, change, change_pct = clean_float(raw.get("previous_close")), clean_float(raw.get("change")), clean_float(raw.get("change_percent"))
     if prev_close is None or prev_close <= 0:
-        if prev_quote and prev_quote.prev_close and prev_quote.prev_close > 0:
-            prev_close = float(prev_quote.prev_close)
-        elif change is not None and (price - change) > 0:
+        if change is not None and (price - change) > 0:
             prev_close = price - change
+        elif prev_quote and prev_quote.prev_close and prev_quote.prev_close > 0:
+            prev_close = float(prev_quote.prev_close)
     if prev_close is not None and prev_close > 0:
         change = (price - prev_close) if change is None else change
         change_pct = ((change / prev_close) * 100.0) if change_pct is None else change_pct
@@ -117,10 +117,15 @@ class YahooLiveClient:
                 if (desired := set(self._desired_symbols)) != self._active_symbols:
                     await self._send_subscription_diff(ws, desired)
             except asyncio.TimeoutError:
-                if (desired := set(self._desired_symbols)) != self._active_symbols:
-                    await self._send_subscription_diff(ws, desired)
-                elif desired:
-                    await self._send_batched(ws, "subscribe", sorted(desired))
+                try:
+                    if (desired := set(self._desired_symbols)) != self._active_symbols:
+                        await self._send_subscription_diff(ws, desired)
+                    elif desired:
+                        await self._send_batched(ws, "subscribe", sorted(desired))
+                except Exception:
+                    break
+            except Exception:
+                break
 
     async def _close_ws(self) -> None:
         ws, self._ws = self._ws, None

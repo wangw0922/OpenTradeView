@@ -5,12 +5,25 @@ from typing import Literal
 from zoneinfo import ZoneInfo
 
 ET_TZ = ZoneInfo("America/New_York")
+SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+HK_TZ = ZoneInfo("Asia/Hong_Kong")
+TAIPEI_TZ = ZoneInfo("Asia/Taipei")
+TOKYO_TZ = ZoneInfo("Asia/Tokyo")
+SEOUL_TZ = ZoneInfo("Asia/Seoul")
 
 MarketType = Literal["us_equity", "futures", "forex", "crypto"]
 SessionType = Literal["overnight", "pre", "regular", "post", "maintenance", "closed", "24x7", "futures"]
 
 CRYPTO_SWAP_SUFFIXES = ("-USDT-SWAP", "-USD-SWAP", "-USDC-SWAP")
 CRYPTO_SUFFIXES = ("-USD", "-USDT", "-USDC", "-BTC", "-ETH", "-EUR", *CRYPTO_SWAP_SUFFIXES)
+TV_SPOT_SYMBOL_MAP: dict[str, tuple[str, str, str]] = {
+    "XAUUSD": ("TVC:GOLD", "现货黄金 / 国际金价 (GOLD)", "USD"),
+    "XAUUSD=X": ("TVC:GOLD", "现货黄金 / 国际金价 (GOLD)", "USD"),
+    "XAGUSD": ("TVC:SILVER", "现货白银 / 国际银价 (SILVER)", "USD"),
+    "XAGUSD=X": ("TVC:SILVER", "现货白银 / 国际银价 (SILVER)", "USD"),
+    "XPTUSD": ("TVC:PLATINUM", "现货铂金 (PLATINUM)", "USD"),
+    "XPDUSD": ("TVC:PALLADIUM", "现货钯金 (PALLADIUM)", "USD"),
+}
 NON_US_EXCHANGE_SUFFIXES = (
     ".HK", ".SS", ".SZ", ".BJ", ".TW", ".TWO", ".KS", ".KQ", ".T",
     ".L", ".DE", ".F", ".PA", ".AS", ".BR", ".SW", ".MI", ".MC",
@@ -19,15 +32,25 @@ NON_US_EXCHANGE_SUFFIXES = (
 
 
 def detect_market_type(symbol: str) -> MarketType:
-    """根据 Yahoo 标的代码后缀识别市场类别。"""
+    """根据标的代码前缀/后缀识别市场类别。"""
     upper = symbol.strip().upper()
-    if upper.endswith("=F"):
+    if upper in TV_SPOT_SYMBOL_MAP or upper.endswith("=F"):
         return "futures"
     if upper.endswith("=X"):
         return "forex"
     if any(upper.endswith(suffix) for suffix in CRYPTO_SUFFIXES):
         return "crypto"
     return "us_equity"
+
+
+def is_tv_spot_symbol(symbol: str) -> bool:
+    return symbol.strip().upper() in TV_SPOT_SYMBOL_MAP
+
+
+def to_tv_spot_symbol(symbol: str) -> str:
+    upper = symbol.strip().upper()
+    entry = TV_SPOT_SYMBOL_MAP.get(upper)
+    return entry[0] if entry else upper
 
 
 def is_us_equity_symbol(symbol: str) -> bool:
@@ -80,8 +103,56 @@ def classify_us_equity_session(ts_utc: int) -> tuple[SessionType, str]:
     return "post", date_str
 
 
+def classify_non_us_session(symbol: str, ts_utc: int) -> tuple[SessionType, str]:
+    """根据亚太及主要指数本地交易所开收盘时间判定开盘/休市状态与交易日。"""
+    upper = symbol.strip().upper()
+    dt_utc = datetime.fromtimestamp(ts_utc, tz=timezone.utc)
+
+    def _local_info(tz: ZoneInfo | timezone) -> tuple[int, time, str]:
+        dt_local = dt_utc.astimezone(tz)
+        return dt_local.weekday(), dt_local.time(), dt_local.date().isoformat()
+
+    if upper.endswith((".SS", ".SZ", ".BJ")):
+        wd, t, d_str = _local_info(SHANGHAI_TZ)
+        is_open = wd < 5 and ((time(9, 15) <= t <= time(11, 30)) or (time(13, 0) <= t <= time(15, 0)))
+        return ("regular" if is_open else "closed"), d_str
+
+    if upper.endswith(".HK") or upper in ("^HSI", "^HSCE", "^HSTECH"):
+        wd, t, d_str = _local_info(HK_TZ)
+        is_open = wd < 5 and ((time(9, 0) <= t <= time(12, 0)) or (time(13, 0) <= t <= time(16, 10)))
+        return ("regular" if is_open else "closed"), d_str
+
+    if upper.endswith((".TW", ".TWO")) or upper == "^TWII":
+        wd, t, d_str = _local_info(TAIPEI_TZ)
+        is_open = wd < 5 and (time(9, 0) <= t <= time(13, 30))
+        return ("regular" if is_open else "closed"), d_str
+
+    if upper.endswith(".T") or upper in ("^N225", "^TOPX"):
+        wd, t, d_str = _local_info(TOKYO_TZ)
+        is_open = wd < 5 and ((time(9, 0) <= t <= time(11, 30)) or (time(12, 30) <= t <= time(15, 30)))
+        return ("regular" if is_open else "closed"), d_str
+
+    if upper.endswith((".KS", ".KQ")) or upper in ("^KS11", "^KS200"):
+        wd, t, d_str = _local_info(SEOUL_TZ)
+        is_open = wd < 5 and (time(9, 0) <= t <= time(15, 30))
+        return ("regular" if is_open else "closed"), d_str
+
+    if upper == "^VIX":
+        wd, t, d_str = _local_info(ET_TZ)
+        is_open = wd < 5 and (time(3, 0) <= t <= time(16, 15))
+        return ("regular" if is_open else "closed"), d_str
+
+    if upper.startswith("^"):
+        wd, t, d_str = _local_info(ET_TZ)
+        is_open = wd < 5 and (time(9, 30) <= t <= time(16, 15))
+        return ("regular" if is_open else "closed"), d_str
+
+    wd, _, d_str = _local_info(timezone.utc)
+    return ("regular" if wd < 5 else "closed"), d_str
+
+
 def classify_bar_session(symbol: str, ts_utc: int, interval: str = "5m") -> tuple[SessionType, str]:
-    """按标的类型与周期对 K 线时段分类。日线及以上使用 UTC 交易日避免午夜偏移 1 天。"""
+    """按标的类型与周期对 K 线时段分类。日线及以上按各自市场日切归属交易日。"""
     market_type = detect_market_type(symbol)
     dt_utc = datetime.fromtimestamp(ts_utc, tz=timezone.utc)
     if market_type == "crypto":
@@ -93,6 +164,12 @@ def classify_bar_session(symbol: str, ts_utc: int, interval: str = "5m") -> tupl
     if market_type in ("futures", "forex"):
         weekday = dt_et.weekday()
         t = dt_et.time()
+        if interval in ("1d", "1wk", "1mo"):
+            if weekday in (0, 1, 2, 3, 6) and t >= time(17, 0):
+                trade_date = (dt_et.date() + timedelta(days=1)).isoformat()
+            else:
+                trade_date = et_date
+            return "futures", trade_date
         # 周六全休；周日 18:00 前休；周五 17:00 后休；周一至周四 17:00-18:00 ET 每日维护窗
         if (
             weekday == 5
@@ -109,7 +186,7 @@ def classify_bar_session(symbol: str, ts_utc: int, interval: str = "5m") -> tupl
         return "regular", utc_date
 
     if not is_us_equity_symbol(symbol):
-        return "regular", et_date
+        return classify_non_us_session(symbol, ts_utc)
 
     return classify_us_equity_session(ts_utc)
 
