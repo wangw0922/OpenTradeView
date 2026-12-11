@@ -248,3 +248,108 @@ def test_full_market_map_sp500_gics_and_sparklines(tmp_path: Path, monkeypatch):
         r_fallback = client.get("/api/market/heatmap?preset=nasdaq100")
         assert r_fallback.status_code == 200
         assert r_fallback.json()["total_items"] >= 10
+
+
+def test_market_overview_indices_and_breadth(tmp_path: Path, monkeypatch):
+    from app.providers import market_map as mm_mod
+
+    monkeypatch.setattr(settings, "openview_access_password", "")
+    calls = {"get": 0, "post": 0}
+
+    class _Resp:
+        def __init__(self, payload: dict) -> None:
+            self._payload = payload
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return self._payload
+
+    class _FakeHttp:
+        async def get(self, url, params=None, headers=None, timeout=8.0):
+            calls["get"] += 1
+            base_px = 7100.0 if "^GSPC" in url else (23600.0 if "^IXIC" in url else (49300.0 if "^DJI" in url else 266.0))
+            return _Resp(
+                {
+                    "chart": {
+                        "result": [
+                            {
+                                "meta": {
+                                    "regularMarketPrice": base_px + 25.0,
+                                    "chartPreviousClose": base_px,
+                                    "regularMarketTime": 1797010200,
+                                },
+                                "timestamp": [1797004200, 1797005100, 1797006000],
+                                "indicators": {
+                                    "quote": [
+                                        {
+                                            "open": [base_px + 2.0, base_px + 10.0, base_px + 18.0],
+                                            "high": [base_px + 12.0, base_px + 20.0, base_px + 28.0],
+                                            "low": [base_px - 1.0, base_px + 8.0, base_px + 15.0],
+                                            "close": [base_px + 10.0, base_px + 18.0, base_px + 25.0],
+                                            "volume": [1000, 1200, 1500],
+                                        }
+                                    ]
+                                },
+                            }
+                        ]
+                    }
+                }
+            )
+
+        async def post(self, url, json=None, headers=None, timeout=8.0):
+            calls["post"] += 1
+            body = json or {}
+            if "symbols" in body:
+                return _Resp(
+                    {
+                        "data": [
+                            {"s": "AMEX:SPY", "d": ["SPY", 0.62]},
+                            {"s": "NASDAQ:QQQ", "d": ["QQQ", 0.75]},
+                            {"s": "AMEX:DIA", "d": ["DIA", 0.58]},
+                            {"s": "AMEX:IWM", "d": ["IWM", 0.81]},
+                        ]
+                    }
+                )
+            flts = body.get("filter") or []
+            if len(flts) == 2:
+                return _Resp({"totalCount": 6000})
+            last = flts[-1]
+            left, op = last.get("left"), last.get("operation")
+            cnt_map = {
+                ("change", "greater"): 3240,
+                ("change", "less"): 2580,
+                ("price_52_week_high", "eless"): 120,
+                ("price_52_week_low", "egreater"): 380,
+                ("close", "greater"): 2100,
+                ("close", "less"): 3600,
+            }
+            if left == "close" and last.get("right") == "SMA200":
+                return _Resp({"totalCount": 1800 if op == "greater" else 3900})
+            return _Resp({"totalCount": cnt_map.get((left, op), 0)})
+
+    monkeypatch.setattr(mm_mod, "get_http_client", lambda: _FakeHttp())
+    app = create_app(db_path=str(tmp_path / "overview.db"), provider=DummyM9Provider(), enable_background_tasks=False)
+
+    with TestClient(app) as client:
+        r1 = client.get("/api/market/overview")
+        assert r1.status_code == 200
+        data = r1.json()
+        assert len(data["indices"]) == 4
+        sp = data["indices"][0]
+        assert sp["symbol"] == "^GSPC" and sp["name"] == "S&P 500"
+        assert sp["rel_volume"] == 0.62 and len(sp["candles"]) == 3
+        assert data["indices"][3]["symbol"] == "^RUT" and data["indices"][3]["rel_volume"] == 0.81
+        b = data["breadth"]
+        assert b["advancing"]["total"] == 6000 and b["advancing"]["up_count"] == 3240 and b["advancing"]["up_pct"] == 54.0
+        assert b["new_high_low"]["up_count"] == 120 and b["new_high_low"]["down_count"] == 380
+        assert b["sma50"]["up_count"] == 2100 and b["sma200"]["down_count"] == 3900
+        assert round(b["bull_pct"] + b["bear_pct"], 1) == 100.0
+        assert len(b["sentiment_series"]) == 3
+
+        # 命中 45s 缓存，不再触发外网请求
+        first_calls = dict(calls)
+        r2 = client.get("/api/market/overview")
+        assert r2.status_code == 200
+        assert calls == first_calls

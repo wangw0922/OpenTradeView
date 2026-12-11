@@ -1,5 +1,5 @@
 import {
-  ChevronRight, Edit2, Maximize2, Minimize2, PanelLeftClose, PanelLeftOpen, Plus, RefreshCw, Search, Trash2, X,
+  Activity, ChevronRight, Edit2, Maximize2, Minimize2, PanelLeftClose, PanelLeftOpen, Plus, RefreshCw, Search, Trash2, X,
 } from "lucide-react";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
@@ -16,6 +16,7 @@ import {
 import { formatPrice } from "../utils/time";
 import { computeNestedSectorTreemap, getItemPerfPercent, type NestedSectorTreemapLayout, type TreemapRect } from "../utils/treemapLayout";
 import { HeatmapHoverCard } from "./HeatmapHoverCard";
+import { MarketOverviewPanel } from "./MarketOverviewPanel";
 import { ModalShell } from "./ui/Primitives";
 
 interface HoveredTileState {
@@ -198,13 +199,13 @@ const HeatmapGrid = memo(function HeatmapGrid({
 
 export function MarketHeatmapView({ mode = "drawer", onSelectSymbol }: { mode?: "drawer" | "fullscreen" | "mobile"; onSelectSymbol?: () => void }) {
   const {
-    colorScheme, watchlist, heatmapPresets, activeWatchlistGroupId,
-    setSymbol, setHeatmapFullscreen, createHeatmapPreset, updateHeatmapPreset, deleteHeatmapPreset,
+    colorScheme, watchlist, heatmapPresets, activeWatchlistGroupId, marketOverviewOpen,
+    setSymbol, setMarketOverviewOpen, setHeatmapFullscreen, createHeatmapPreset, updateHeatmapPreset, deleteHeatmapPreset,
   } = useAppStore(
     useShallow((s) => ({
       colorScheme: s.colorScheme, watchlist: s.watchlist, heatmapPresets: s.heatmapPresets,
-      activeWatchlistGroupId: s.activeWatchlistGroupId, setSymbol: s.setSymbol,
-      setHeatmapFullscreen: s.setHeatmapFullscreen, createHeatmapPreset: s.createHeatmapPreset,
+      activeWatchlistGroupId: s.activeWatchlistGroupId, marketOverviewOpen: s.marketOverviewOpen, setSymbol: s.setSymbol,
+      setMarketOverviewOpen: s.setMarketOverviewOpen, setHeatmapFullscreen: s.setHeatmapFullscreen, createHeatmapPreset: s.createHeatmapPreset,
       updateHeatmapPreset: s.updateHeatmapPreset, deleteHeatmapPreset: s.deleteHeatmapPreset,
     }))
   );
@@ -552,6 +553,21 @@ export function MarketHeatmapView({ mode = "drawer", onSelectSymbol }: { mode?: 
               <span>+{maxScale}%</span>
             </div>
           )}
+          {mode === "fullscreen" && (
+            <button
+              type="button"
+              onClick={() => setMarketOverviewOpen(!marketOverviewOpen)}
+              className={`flex items-center gap-1 px-2 py-1 rounded border text-[11px] cursor-pointer transition ${
+                marketOverviewOpen
+                  ? "bg-[#0ea5e9] text-white border-[#0ea5e9] font-medium"
+                  : "border-[var(--tv-border)] text-[#38bdf8] hover:border-[#38bdf8]"
+              }`}
+              title="在云图上方展开或收起四大指数日内走势与市场宽度"
+            >
+              <Activity className="w-3.5 h-3.5" />
+              <span>大盘指数</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => void loadHeatmap()}
@@ -575,6 +591,11 @@ export function MarketHeatmapView({ mode = "drawer", onSelectSymbol }: { mode?: 
       </div>
 
       {/* 抽屉与移动端精简状态条 */}
+      {mode === "fullscreen" && marketOverviewOpen && (
+        <div className="max-h-[38vh] overflow-y-auto shrink-0">
+          <MarketOverviewPanel embeddedInHeatmap />
+        </div>
+      )}
       {mode !== "fullscreen" && (
         <div className="px-2.5 py-1 border-b border-[var(--tv-border)]/70 bg-[var(--tv-panel)]/50 flex items-center justify-between text-[10px] text-[var(--tv-text-muted)] shrink-0">
           <span className="truncate">{heatmap ? `${heatmap.preset_name} · ${heatmap.total_items} 标的 / ${heatmap.sectors.length} 板块` : "加载中..."}</span>

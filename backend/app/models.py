@@ -334,6 +334,36 @@ class HeatmapSparklinesResponse(BaseModel):
     period: str; items: dict[str, HeatmapSparklineItemModel]
 
 
+class MarketIndexCandleModel(BaseModel):
+    ts: int; open: float; high: float; low: float; close: float; volume: float = 0.0
+
+
+class MarketIndexCardModel(BaseModel):
+    symbol: str; etf_symbol: str; name: str; date_label: str = ""
+    price: float | None = None; prev_close: float | None = None
+    change: float | None = None; change_percent: float = 0.0; rel_volume: float | None = None
+    candles: list[MarketIndexCandleModel] = Field(default_factory=list)
+
+
+class MarketBreadthPairModel(BaseModel):
+    up_count: int = 0; down_count: int = 0; up_pct: float = 0.0; down_pct: float = 0.0; total: int = 0
+
+
+class MarketBreadthModel(BaseModel):
+    advancing: MarketBreadthPairModel = Field(default_factory=MarketBreadthPairModel)
+    new_high_low: MarketBreadthPairModel = Field(default_factory=MarketBreadthPairModel)
+    sma50: MarketBreadthPairModel = Field(default_factory=MarketBreadthPairModel)
+    sma200: MarketBreadthPairModel = Field(default_factory=MarketBreadthPairModel)
+    bull_pct: float = 50.0; bear_pct: float = 50.0
+    sentiment_series: list[float] = Field(default_factory=list)
+
+
+class MarketOverviewResponse(BaseModel):
+    updated_at: int
+    indices: list[MarketIndexCardModel]
+    breadth: MarketBreadthModel
+
+
 class ScreenerRowModel(BaseModel):
     symbol: str; name: str; sector: str; price: float | None = None; change_percent: float | None = None
     amplitude_pct: float | None = None; volume: float | None = None; dollar_volume: float | None = None
