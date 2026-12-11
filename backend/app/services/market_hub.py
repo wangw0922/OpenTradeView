@@ -18,11 +18,13 @@ from app.core.repo import SqliteTableRepo, dumps_json, loads_json
 from app.db import get_db
 from app.models import (
     AggregatedNewsItemModel, AggregatedNewsResponse, CalendarDayGroupModel, CalendarEventItemModel,
-    CalendarResponse, HeatmapItemModel, HeatmapPresetModel, HeatmapResponse, HeatmapSectorModel,
+    CalendarResponse, HeatmapIndustryModel, HeatmapItemModel, HeatmapPresetModel, HeatmapResponse,
+    HeatmapSectorModel, HeatmapSparklineItemModel, HeatmapSparklinesResponse,
     ScreenerResponse, ScreenerRowModel,
 )
 from app.providers.base import MarketDataProvider
 from app.providers.composite import CompositeMarketDataProvider
+from app.providers.market_map import FULL_MAP_PRESETS, fetch_tv_market_map, fetch_yahoo_sparklines, normalize_tv_ticker
 from app.providers.yahoo import YahooProvider
 from app.sessions import is_crypto_symbol
 
@@ -59,6 +61,8 @@ class MarketHubService:
     def __init__(self, provider: MarketDataProvider, db_path: str) -> None:
         self._provider, self._db_path = provider, db_path
         self._snap_cache: TTLCache[str, _SymbolSnap] = TTLCache(maxsize=512, default_ttl=120)
+        self._full_map_cache: TTLCache[str, HeatmapResponse] = TTLCache(maxsize=16, default_ttl=60)
+        self._spark_cache: TTLCache[str, HeatmapSparklineItemModel] = TTLCache(maxsize=1024, default_ttl=180)
         self._news_cache: TTLCache[str, AggregatedNewsResponse] = TTLCache(maxsize=128, default_ttl=300)
         self._calendar_cache: TTLCache[str, CalendarResponse] = TTLCache(maxsize=32, default_ttl=900)
         self._dl_sem = asyncio.Semaphore(2)
@@ -205,7 +209,102 @@ class MarketHubService:
         with get_db(self._db_path, write=True) as conn:
             return conn.execute("DELETE FROM heatmap_presets WHERE id = ?", (preset_id,)).rowcount > 0
 
+    @staticmethod
+    def _build_heatmap_sectors(raw_items: list[HeatmapItemModel]) -> list[HeatmapSectorModel]:
+        """将个股清单同时聚合为二级行业（Industry）与一级板块（Sector）两层嵌套统计结构。"""
+        sector_map: dict[str, list[HeatmapItemModel]] = {}
+        for item in raw_items:
+            sector_map.setdefault(item.sector, []).append(item)
+        sectors: list[HeatmapSectorModel] = []
+        for sec_name, sec_items in sector_map.items():
+            sec_items.sort(key=lambda i: i.market_cap, reverse=True)
+            ind_map: dict[str, list[HeatmapItemModel]] = {}
+            for item in sec_items:
+                ind_name = item.industry.strip() if item.industry and item.industry.strip() else sec_name
+                ind_map.setdefault(ind_name, []).append(item)
+            industries: list[HeatmapIndustryModel] = []
+            for ind_name, ind_items in ind_map.items():
+                ind_items.sort(key=lambda i: i.market_cap, reverse=True)
+                ind_mcap = sum(i.market_cap for i in ind_items)
+                ind_weighted = (
+                    sum(i.change_percent * i.market_cap for i in ind_items) / ind_mcap
+                    if ind_mcap > 0
+                    else sum(i.change_percent for i in ind_items) / max(len(ind_items), 1)
+                )
+                industries.append(
+                    HeatmapIndustryModel(
+                        name=ind_name,
+                        sector=sec_name,
+                        total_market_cap=ind_mcap,
+                        total_dollar_volume=sum(i.dollar_volume for i in ind_items),
+                        avg_change_percent=round(ind_weighted, 2),
+                        items=ind_items,
+                    )
+                )
+            industries.sort(key=lambda ind: ind.total_market_cap, reverse=True)
+            total_mcap = sum(i.market_cap for i in sec_items)
+            weighted = (
+                sum(i.change_percent * i.market_cap for i in sec_items) / total_mcap
+                if total_mcap > 0
+                else sum(i.change_percent for i in sec_items) / max(len(sec_items), 1)
+            )
+            sectors.append(
+                HeatmapSectorModel(
+                    name=sec_name,
+                    total_market_cap=total_mcap,
+                    total_dollar_volume=sum(i.dollar_volume for i in sec_items),
+                    avg_change_percent=round(weighted, 2),
+                    items=sec_items,
+                    industries=industries,
+                )
+            )
+        sectors.sort(key=lambda s: s.total_market_cap, reverse=True)
+        return sectors
+
     async def get_heatmap(self, preset: str = "sp_core", group_id: str = "all") -> HeatmapResponse:
+        if preset in FULL_MAP_PRESETS:
+            if (cached := self._full_map_cache.get(preset)) is not None:
+                return cached
+            try:
+                preset_name, raw_items = await fetch_tv_market_map(preset)
+                if raw_items:
+                    sectors = self._build_heatmap_sectors(raw_items)
+                    resp = HeatmapResponse(
+                        preset_id=preset,
+                        preset_name=preset_name,
+                        kind="market_map",
+                        updated_at=int(time.time()),
+                        total_items=sum(len(s.items) for s in sectors),
+                        sectors=sectors,
+                    )
+                    self._full_map_cache.set(preset, resp)
+                    return resp
+            except Exception:
+                pass
+            # 外网不可达时平滑降级为本地核心成分股池
+            fallback_tag = str(FULL_MAP_PRESETS[preset].get("fallback_tag") or "sp_core")
+            wl_rows = self._load_watchlist_rows()
+            symbols = [m.symbol for m in CORE_UNIVERSE if fallback_tag in m.tags]
+            snaps = await self._ensure_snapshots(symbols, wl_rows=wl_rows)
+            raw_items = [
+                HeatmapItemModel(
+                    symbol=s.symbol, name=s.name, sector=s.sector, industry=s.sector,
+                    price=s.price, prev_close=s.prev_close, change_percent=s.change_percent or 0.0,
+                    volume=s.volume, dollar_volume=max(s.dollar_volume, 1.0), market_cap=max(s.market_cap, 1e9),
+                )
+                for sym in dict.fromkeys(symbols)
+                if (s := snaps.get(sym)) is not None
+            ]
+            sectors = self._build_heatmap_sectors(raw_items)
+            return HeatmapResponse(
+                preset_id=preset,
+                preset_name=str(FULL_MAP_PRESETS[preset]["name"]),
+                kind="market_map",
+                updated_at=int(time.time()),
+                total_items=sum(len(s.items) for s in sectors),
+                sectors=sectors,
+            )
+
         wl_rows = self._load_watchlist_rows()
         preset_name, kind = "标普核心板块云图", "system"
         if preset == "nasdaq_core":
@@ -219,18 +318,36 @@ class MarketHubService:
             symbols = [m.symbol for m in CORE_UNIVERSE if "sp_core" in m.tags]
 
         snaps = await self._ensure_snapshots(symbols, wl_rows=wl_rows)
-        sector_map: dict[str, list[HeatmapItemModel]] = {}
-        for sym in dict.fromkeys(symbols):
-            if (s := snaps.get(sym)):
-                sector_map.setdefault(s.sector, []).append(HeatmapItemModel(symbol=s.symbol, name=s.name, sector=s.sector, price=s.price, prev_close=s.prev_close, change_percent=s.change_percent or 0.0, volume=s.volume, dollar_volume=max(s.dollar_volume, 1.0), market_cap=max(s.market_cap, 1e9)))
-        sectors: list[HeatmapSectorModel] = []
-        for sec_name, items in sector_map.items():
-            total_mcap = sum(i.market_cap for i in items)
-            weighted = sum(i.change_percent * i.market_cap for i in items) / total_mcap if total_mcap > 0 else sum(i.change_percent for i in items) / max(len(items), 1)
-            items.sort(key=lambda i: i.market_cap, reverse=True)
-            sectors.append(HeatmapSectorModel(name=sec_name, total_market_cap=total_mcap, total_dollar_volume=sum(i.dollar_volume for i in items), avg_change_percent=round(weighted, 2), items=items))
-        sectors.sort(key=lambda s: s.total_market_cap, reverse=True)
+        raw_items = [
+            HeatmapItemModel(
+                symbol=s.symbol, name=s.name, sector=s.sector, industry=s.sector,
+                price=s.price, prev_close=s.prev_close, change_percent=s.change_percent or 0.0,
+                volume=s.volume, dollar_volume=max(s.dollar_volume, 1.0), market_cap=max(s.market_cap, 1e9),
+            )
+            for sym in dict.fromkeys(symbols)
+            if (s := snaps.get(sym)) is not None
+        ]
+        sectors = self._build_heatmap_sectors(raw_items)
         return HeatmapResponse(preset_id=preset, preset_name=preset_name, kind=kind, updated_at=int(time.time()), total_items=sum(len(s.items) for s in sectors), sectors=sectors)
+
+    async def get_heatmap_sparklines(self, symbols: list[str], period: str = "1d") -> HeatmapSparklinesResponse:
+        clean_syms = list(dict.fromkeys(normalize_tv_ticker(s) for s in symbols if s and s.strip()))[:24]
+        items: dict[str, HeatmapSparklineItemModel] = {}
+        missing: list[str] = []
+        for sym in clean_syms:
+            if (cached := self._spark_cache.get(f"{sym}:{period}")) is not None:
+                items[sym] = cached
+            else:
+                missing.append(sym)
+        if missing:
+            try:
+                fetched = await fetch_yahoo_sparklines(missing, period=period)
+                for sym, sp in fetched.items():
+                    self._spark_cache.set(f"{sym}:{period}", sp)
+                    items[sym] = sp
+            except Exception:
+                pass
+        return HeatmapSparklinesResponse(period=period, items=items)
 
     async def get_calendar(self, scope: str = "watchlist") -> CalendarResponse:
         if (cached := self._calendar_cache.get(scope)) is not None:

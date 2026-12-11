@@ -1,9 +1,17 @@
-import type { HeatmapItem, HeatmapSector, HeatmapWeightMode } from "../types/market";
+import type { HeatmapIndustry, HeatmapItem, HeatmapPerfPeriod, HeatmapSector, HeatmapWeightMode } from "../types/market";
 
 export interface TreemapRect { x: number; y: number; width: number; height: number; }
 export interface TreemapWeightedInput<T> { data: T; weight: number; }
 export interface TreemapLayoutNode<T> { data: T; x: number; y: number; width: number; height: number; }
 export interface SectorTreemapLayout { sector: HeatmapSector; rect: TreemapRect; headerHeight: number; items: TreemapLayoutNode<HeatmapItem>[]; }
+export interface IndustryTreemapLayout { industry: HeatmapIndustry; rect: TreemapRect; headerHeight: number; items: TreemapLayoutNode<HeatmapItem>[]; }
+export interface NestedSectorTreemapLayout { sector: HeatmapSector; rect: TreemapRect; headerHeight: number; industries: IndustryTreemapLayout[]; }
+export interface NestedTreemapOptions {
+  sectorHeaderHeight?: number;
+  industryHeaderHeight?: number;
+  sectorGap?: number;
+  industryGap?: number;
+}
 
 function worstAspectRatio(areas: number[], sideLen: number): number {
   if (areas.length === 0 || sideLen <= 0) return Infinity;
@@ -58,6 +66,19 @@ export function getHeatmapItemWeight(item: HeatmapItem, mode: HeatmapWeightMode)
   return Math.max(item.market_cap || 0, 1e6);
 }
 
+export function getItemPerfPercent(item: HeatmapItem, period: HeatmapPerfPeriod): number {
+  switch (period) {
+    case "1w": return item.perf_1w ?? 0;
+    case "1m": return item.perf_1m ?? 0;
+    case "3m": return item.perf_3m ?? 0;
+    case "6m": return item.perf_6m ?? 0;
+    case "ytd": return item.perf_ytd ?? 0;
+    case "1y": return item.perf_1y ?? 0;
+    case "1d":
+    default: return item.change_percent ?? 0;
+  }
+}
+
 export function computeSectorTreemap(sectors: HeatmapSector[], rect: TreemapRect, weightMode: HeatmapWeightMode, headerHeight = 20, gap = 2): SectorTreemapLayout[] {
   if (sectors.length === 0 || rect.width <= 0 || rect.height <= 0) return [];
   const sectorInputs = sectors.filter((s) => s.items.length > 0).map((sector) => ({
@@ -69,5 +90,82 @@ export function computeSectorTreemap(sectors: HeatmapSector[], rect: TreemapRect
     const contentRect: TreemapRect = { x: innerRect.x, y: innerRect.y + effectiveHeader, width: innerRect.width, height: Math.max(0, innerRect.height - effectiveHeader) };
     const items = computeSquarifiedTreemap(node.data.items.map((item) => ({ data: item, weight: getHeatmapItemWeight(item, weightMode) })), contentRect);
     return { sector: node.data, rect: innerRect, headerHeight: effectiveHeader, items };
+  });
+}
+
+export function computeNestedSectorTreemap(
+  sectors: HeatmapSector[],
+  rect: TreemapRect,
+  weightMode: HeatmapWeightMode,
+  opts: NestedTreemapOptions = {}
+): NestedSectorTreemapLayout[] {
+  if (sectors.length === 0 || rect.width <= 0 || rect.height <= 0) return [];
+  const secHdrH = opts.sectorHeaderHeight ?? 20;
+  const indHdrH = opts.industryHeaderHeight ?? 13;
+  const secGap = opts.sectorGap ?? 3;
+  const indGap = opts.industryGap ?? 1;
+
+  const sectorInputs = sectors.filter((s) => s.items.length > 0).map((sector) => ({
+    data: sector,
+    weight: sector.items.reduce((acc, it) => acc + getHeatmapItemWeight(it, weightMode), 0),
+  }));
+
+  return computeSquarifiedTreemap(sectorInputs, rect).map((secNode) => {
+    const innerRect: TreemapRect = {
+      x: secNode.x + secGap / 2,
+      y: secNode.y + secGap / 2,
+      width: Math.max(0, secNode.width - secGap),
+      height: Math.max(0, secNode.height - secGap),
+    };
+    const effSecHeader = innerRect.height >= secHdrH + 18 && innerRect.width >= 48 ? secHdrH : 0;
+    const secContentRect: TreemapRect = {
+      x: innerRect.x,
+      y: innerRect.y + effSecHeader,
+      width: innerRect.width,
+      height: Math.max(0, innerRect.height - effSecHeader),
+    };
+
+    const rawIndustries: HeatmapIndustry[] =
+      secNode.data.industries && secNode.data.industries.length > 0
+        ? secNode.data.industries.filter((ind) => ind.items.length > 0)
+        : [
+            {
+              name: secNode.data.name,
+              sector: secNode.data.name,
+              total_market_cap: secNode.data.total_market_cap,
+              total_dollar_volume: secNode.data.total_dollar_volume,
+              avg_change_percent: secNode.data.avg_change_percent,
+              items: secNode.data.items,
+            },
+          ];
+
+    const multiIndustry = rawIndustries.length > 1;
+    const indInputs = rawIndustries.map((industry) => ({
+      data: industry,
+      weight: industry.items.reduce((acc, it) => acc + getHeatmapItemWeight(it, weightMode), 0),
+    }));
+
+    const industries: IndustryTreemapLayout[] = computeSquarifiedTreemap(indInputs, secContentRect).map((indNode) => {
+      const indRect: TreemapRect = {
+        x: indNode.x + indGap / 2,
+        y: indNode.y + indGap / 2,
+        width: Math.max(0, indNode.width - indGap),
+        height: Math.max(0, indNode.height - indGap),
+      };
+      const effIndHeader = multiIndustry && indRect.height >= indHdrH + 16 && indRect.width >= 56 ? indHdrH : 0;
+      const indContentRect: TreemapRect = {
+        x: indRect.x,
+        y: indRect.y + effIndHeader,
+        width: indRect.width,
+        height: Math.max(0, indRect.height - effIndHeader),
+      };
+      const items = computeSquarifiedTreemap(
+        indNode.data.items.map((item) => ({ data: item, weight: getHeatmapItemWeight(item, weightMode) })),
+        indContentRect
+      );
+      return { industry: indNode.data, rect: indRect, headerHeight: effIndHeader, items };
+    });
+
+    return { sector: secNode.data, rect: innerRect, headerHeight: effSecHeader, industries };
   });
 }

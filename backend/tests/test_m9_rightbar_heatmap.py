@@ -164,3 +164,87 @@ def test_notes_and_market_hub_heatmap(tmp_path: Path, monkeypatch):
         news = client.get("/api/market/news?scope=watchlist")
         assert news.status_code == 200
         assert len(news.json()["items"]) >= 1
+
+
+def test_full_market_map_sp500_gics_and_sparklines(tmp_path: Path, monkeypatch):
+    from app.providers import market_map as mm_mod
+
+    monkeypatch.setattr(settings, "openview_access_password", "")
+
+    calls = {"post": 0, "get": 0}
+    fail_post = False
+
+    class _Resp:
+        def __init__(self, payload: dict) -> None:
+            self._payload = payload
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return self._payload
+
+    class _FakeHttp:
+        async def post(self, url, json=None, headers=None, timeout=10.0):
+            calls["post"] += 1
+            if fail_post:
+                raise RuntimeError("network down")
+            return _Resp(
+                {
+                    "totalCount": 6,
+                    "data": [
+                        {"d": ["NVDA", "NVIDIA Corp", 126.2, 1.5, 1.87, 3.1e12, 5e7, 6.3e9, "Electronic Technology", "Semiconductors", 3.2, 8.1, 15.0, 22.0, 45.0, 38.0]},
+                        {"d": ["AMAT", "Applied Materials", 190.0, 2.1, 3.9, 1.6e11, 8e6, 1.5e9, "Producer Manufacturing", "Industrial Machinery", 2.4, 5.0, 10.0, 12.0, 20.0, 18.0]},
+                        {"d": ["AAPL", "Apple Inc.", 240.0, -0.4, -0.96, 3.6e12, 4e7, 9.6e9, "Electronic Technology", "Telecommunications Equipment", 0.5, 2.0, 6.0, 14.0, 22.0, 19.0]},
+                        {"d": ["GOOGL", "Alphabet Inc", 180.0, -1.2, -2.18, 2.2e12, 2e7, 3.6e9, "Technology Services", "Internet Software/Services", -0.8, 4.1, 9.2, 11.5, 30.0, 24.0]},
+                        {"d": ["BRK.B", "Berkshire Hathaway", 460.0, -0.35, -1.61, 9.9e11, 3e6, 1.4e9, "Finance", "Multi-Line Insurance", 1.1, 2.5, 5.5, 8.0, 18.0, 16.0]},
+                        {"d": ["WELL", "Welltower Inc", 130.0, 0.9, 1.16, 8.0e10, 2e6, 2.6e8, "Finance", "Real Estate Investment Trusts", 0.4, 1.2, 3.3, 6.6, 15.0, 12.0]},
+                    ],
+                }
+            )
+
+        async def get(self, url, params=None, headers=None, timeout=8.0):
+            calls["get"] += 1
+            long_series = [120.0 + i * 0.1 for i in range(80)]
+            return _Resp(
+                {
+                    "NVDA": {"close": [*long_series, None, 126.2], "chartPreviousClose": 124.33},
+                    "BRK-B": {"close": [461.0, 460.5, 460.0], "chartPreviousClose": 461.61},
+                }
+            )
+
+    monkeypatch.setattr(mm_mod, "get_http_client", lambda: _FakeHttp())
+    app = create_app(db_path=str(tmp_path / "full_map.db"), provider=DummyM9Provider(), enable_background_tasks=False)
+
+    with TestClient(app) as client:
+        r_sp = client.get("/api/market/heatmap?preset=sp500")
+        assert r_sp.status_code == 200
+        body = r_sp.json()
+        assert body["total_items"] == 6
+        assert body["kind"] == "market_map"
+        by_sec = {s["name"]: s for s in body["sectors"]}
+        assert "Technology" in by_sec and "Communication Services" in by_sec and "Real Estate" in by_sec
+        tech_inds = {i["name"]: i for i in by_sec["Technology"]["industries"]}
+        assert "Semiconductors" in tech_inds and "Semiconductor Equipment" in tech_inds
+        assert any(it["symbol"] == "BRK-B" for it in by_sec["Financial"]["items"])
+        nvda = next(it for it in tech_inds["Semiconductors"]["items"] if it["symbol"] == "NVDA")
+        assert nvda["perf_1w"] == 3.2 and nvda["perf_ytd"] == 38.0
+        # 缓存命中不重复拉取
+        assert client.get("/api/market/heatmap?preset=sp500").json()["total_items"] == 6
+        assert calls["post"] == 1
+
+        # Sparkline 批量拉取、降采样 <=48 点、及缓存命中
+        r_sp1 = client.get("/api/market/heatmap/sparklines?symbols=NVDA,BRK.B&period=1d")
+        assert r_sp1.status_code == 200
+        sp_items = r_sp1.json()["items"]
+        assert len(sp_items["NVDA"]["closes"]) == 48
+        assert sp_items["NVDA"]["prev_close"] == 124.33
+        assert sp_items["BRK-B"]["closes"] == [461.0, 460.5, 460.0]
+        assert client.get("/api/market/heatmap/sparklines?symbols=NVDA,BRK-B&period=1d").status_code == 200
+        assert calls["get"] == 1
+
+        # 外网失败时 nasdaq100 自动降级为本地核心股票池而不报 502
+        fail_post = True
+        r_fallback = client.get("/api/market/heatmap?preset=nasdaq100")
+        assert r_fallback.status_code == 200
+        assert r_fallback.json()["total_items"] >= 10

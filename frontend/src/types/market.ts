@@ -24,6 +24,7 @@ export type IndicatorKind =
 export type ScriptEngine = "pine" | "python";
 export type PinePlotStyle = "line" | "linebr" | "stepline" | "histogram" | "columns" | "circles" | "cross" | "area" | "hline";
 export type HeatmapWeightMode = "market_cap" | "dollar_volume" | "equal";
+export type HeatmapPerfPeriod = "1d" | "1w" | "1m" | "3m" | "6m" | "ytd" | "1y";
 export type RightPanelTab = "watchlist" | "data_window" | "alerts" | "news" | "calendar" | "screener" | "notes" | "heatmap" | "fundamentals" | "objects";
 
 export type PersistableDrawingTool =
@@ -181,9 +182,24 @@ export interface PaperAccountSnapshot { account: PaperAccount; positions: PaperP
 
 export interface SymbolNote { id: string; symbol: string; title: string; content: string; created_at: number; updated_at: number; }
 export interface HeatmapPreset { id: string; name: string; kind: string; symbols: string[]; updated_at: number; }
-export interface HeatmapItem { symbol: string; name: string; sector: string; price: number | null; prev_close: number | null; change_percent: number; volume: number; dollar_volume: number; market_cap: number; }
-export interface HeatmapSector { name: string; total_market_cap: number; total_dollar_volume: number; avg_change_percent: number; items: HeatmapItem[]; }
+export interface HeatmapItem {
+  symbol: string; name: string; sector: string; industry?: string;
+  price: number | null; prev_close: number | null; change_percent: number; change_abs?: number | null;
+  volume: number; dollar_volume: number; market_cap: number;
+  perf_1w?: number | null; perf_1m?: number | null; perf_3m?: number | null;
+  perf_6m?: number | null; perf_ytd?: number | null; perf_1y?: number | null;
+}
+export interface HeatmapIndustry {
+  name: string; sector: string; total_market_cap: number; total_dollar_volume: number;
+  avg_change_percent: number; items: HeatmapItem[];
+}
+export interface HeatmapSector {
+  name: string; total_market_cap: number; total_dollar_volume: number;
+  avg_change_percent: number; items: HeatmapItem[]; industries?: HeatmapIndustry[];
+}
 export interface HeatmapResponse { preset_id: string; preset_name: string; kind: string; updated_at: number; total_items: number; sectors: HeatmapSector[]; }
+export interface HeatmapSparklineItem { symbol: string; prev_close: number | null; closes: number[]; }
+export interface HeatmapSparklinesResponse { period: string; items: Record<string, HeatmapSparklineItem>; }
 export interface ScreenerRow { symbol: string; name: string; sector: string; price: number | null; change_percent: number | null; amplitude_pct: number | null; volume: number | null; dollar_volume: number | null; market_cap: number | null; pe_ratio: number | null; rsi14: number | null; }
 export interface ScreenerResponse { pool: string; updated_at: number; items: ScreenerRow[]; }
 export interface CalendarEventItem extends MarketEvent { symbol: string; name: string; }
