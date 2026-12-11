@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
-import type { HeatmapSector } from "../../types/market";
-import { computeSectorTreemap, computeSquarifiedTreemap } from "../treemapLayout";
+import type { HeatmapItem, HeatmapSector } from "../../types/market";
+import {
+  computeNestedSectorTreemap,
+  computeSectorTreemap,
+  computeSquarifiedTreemap,
+  getItemPerfPercent,
+} from "../treemapLayout";
 
 describe("Squarified Treemap 布局算法", () => {
   it("空数组返回空布局，单节点严密占满容器", () => {
@@ -103,5 +108,103 @@ describe("Squarified Treemap 布局算法", () => {
     const eqSemi = equalLayout.find((s) => s.sector.name === "半导体")!.rect;
     const eqSoft = equalLayout.find((s) => s.sector.name === "软件")!.rect;
     expect((eqSemi.width * eqSemi.height) / (eqSoft.width * eqSoft.height)).toBeCloseTo(2, 0);
+  });
+
+  it("三层嵌套 Treemap（板块 -> 细分行业 -> 个股）边界正确且单行业自动折叠标题栏", () => {
+    const sectors: HeatmapSector[] = [
+      {
+        name: "Technology",
+        total_market_cap: 5000e9,
+        total_dollar_volume: 30e9,
+        avg_change_percent: 2.0,
+        items: [],
+        industries: [
+          {
+            name: "Semiconductors",
+            sector: "Technology",
+            total_market_cap: 3500e9,
+            total_dollar_volume: 20e9,
+            avg_change_percent: 3.0,
+            items: [
+              { symbol: "NVDA", name: "NVIDIA", sector: "Technology", industry: "Semiconductors", price: 126, prev_close: 122, change_percent: 3.2, volume: 1e7, dollar_volume: 15e9, market_cap: 3000e9 },
+              { symbol: "AMD", name: "AMD", sector: "Technology", industry: "Semiconductors", price: 150, prev_close: 147, change_percent: 2.0, volume: 5e6, dollar_volume: 5e9, market_cap: 500e9 },
+            ],
+          },
+          {
+            name: "Packaged Software",
+            sector: "Technology",
+            total_market_cap: 1500e9,
+            total_dollar_volume: 10e9,
+            avg_change_percent: -0.3,
+            items: [
+              { symbol: "MSFT", name: "Microsoft", sector: "Technology", industry: "Packaged Software", price: 440, prev_close: 441, change_percent: -0.25, volume: 3e6, dollar_volume: 10e9, market_cap: 1500e9 },
+            ],
+          },
+        ],
+      },
+      {
+        name: "Energy",
+        total_market_cap: 1000e9,
+        total_dollar_volume: 5e9,
+        avg_change_percent: -4.0,
+        items: [
+          { symbol: "XOM", name: "Exxon", sector: "Energy", industry: "Integrated Oil", price: 110, prev_close: 115, change_percent: -4.0, volume: 4e6, dollar_volume: 5e9, market_cap: 1000e9 },
+        ],
+        industries: [
+          {
+            name: "Integrated Oil",
+            sector: "Energy",
+            total_market_cap: 1000e9,
+            total_dollar_volume: 5e9,
+            avg_change_percent: -4.0,
+            items: [
+              { symbol: "XOM", name: "Exxon", sector: "Energy", industry: "Integrated Oil", price: 110, prev_close: 115, change_percent: -4.0, volume: 4e6, dollar_volume: 5e9, market_cap: 1000e9 },
+            ],
+          },
+        ],
+      },
+    ];
+    sectors[0].items = [...sectors[0].industries![0].items, ...sectors[0].industries![1].items];
+
+    const rootRect = { x: 0, y: 0, width: 1200, height: 700 };
+    const nested = computeNestedSectorTreemap(sectors, rootRect, "market_cap");
+    expect(nested).toHaveLength(2);
+
+    const tech = nested.find((s) => s.sector.name === "Technology")!;
+    const energy = nested.find((s) => s.sector.name === "Energy")!;
+    expect(tech.headerHeight).toBe(20);
+    expect(tech.industries).toHaveLength(2);
+    // 多行业板块留出二级行业标题栏；单行业板块折叠二级标题栏
+    expect(tech.industries[0].headerHeight).toBe(13);
+    expect(energy.industries).toHaveLength(1);
+    expect(energy.industries[0].headerHeight).toBe(0);
+
+    for (const sec of nested) {
+      for (const ind of sec.industries) {
+        for (const leaf of ind.items) {
+          expect(leaf.width).toBeGreaterThan(0);
+          expect(leaf.height).toBeGreaterThan(0);
+          expect(leaf.x).toBeGreaterThanOrEqual(ind.rect.x - 1e-4);
+          expect(leaf.y).toBeGreaterThanOrEqual(ind.rect.y + ind.headerHeight - 1e-4);
+          expect(leaf.x + leaf.width).toBeLessThanOrEqual(ind.rect.x + ind.rect.width + 1e-4);
+          expect(leaf.y + leaf.height).toBeLessThanOrEqual(ind.rect.y + ind.rect.height + 1e-4);
+        }
+      }
+    }
+  });
+
+  it("多周期绩效百分比提取 getItemPerfPercent", () => {
+    const item: HeatmapItem = {
+      symbol: "NVDA", name: "NVIDIA", sector: "Technology", price: 126, prev_close: 125,
+      change_percent: 1.5, volume: 100, dollar_volume: 12600, market_cap: 3e12,
+      perf_1w: 4.2, perf_1m: 11.3, perf_3m: 20.1, perf_6m: 35.4, perf_ytd: 48.9, perf_1y: 82.0,
+    };
+    expect(getItemPerfPercent(item, "1d")).toBe(1.5);
+    expect(getItemPerfPercent(item, "1w")).toBe(4.2);
+    expect(getItemPerfPercent(item, "1m")).toBe(11.3);
+    expect(getItemPerfPercent(item, "3m")).toBe(20.1);
+    expect(getItemPerfPercent(item, "6m")).toBe(35.4);
+    expect(getItemPerfPercent(item, "ytd")).toBe(48.9);
+    expect(getItemPerfPercent(item, "1y")).toBe(82.0);
   });
 });

@@ -9,6 +9,7 @@ from app.models import (
     HeatmapPresetModel,
     HeatmapPresetUpdateRequest,
     HeatmapResponse,
+    HeatmapSparklinesResponse,
     ScreenerResponse,
 )
 
@@ -59,6 +60,17 @@ async def get_market_heatmap(
 ):
     hub = request.app.state.market_hub
     return await hub.get_heatmap(preset=preset, group_id=group_id)
+
+
+@router.get("/api/market/heatmap/sparklines", response_model=HeatmapSparklinesResponse)
+async def get_market_heatmap_sparklines(
+    request: Request,
+    symbols: str = Query(..., min_length=1),
+    period: str = Query(default="1d", pattern="^(1d|1w|1m|3m|6m|ytd|1y)$"),
+):
+    hub = request.app.state.market_hub
+    sym_list = [s.strip() for s in symbols.split(",") if s.strip()]
+    return await hub.get_heatmap_sparklines(sym_list, period=period)
 
 
 @router.get("/api/heatmaps", response_model=list[HeatmapPresetModel])

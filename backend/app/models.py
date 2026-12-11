@@ -304,18 +304,34 @@ class HeatmapPresetUpdateRequest(BaseModel):
 
 
 class HeatmapItemModel(BaseModel):
-    symbol: str; name: str; sector: str; price: float | None = None; prev_close: float | None = None
-    change_percent: float = 0.0; volume: float = 0.0; dollar_volume: float = 0.0; market_cap: float = 0.0
+    symbol: str; name: str; sector: str; industry: str = ""; price: float | None = None; prev_close: float | None = None
+    change_percent: float = 0.0; change_abs: float | None = None; volume: float = 0.0; dollar_volume: float = 0.0; market_cap: float = 0.0
+    perf_1w: float | None = None; perf_1m: float | None = None; perf_3m: float | None = None
+    perf_6m: float | None = None; perf_ytd: float | None = None; perf_1y: float | None = None
+
+
+class HeatmapIndustryModel(BaseModel):
+    name: str; sector: str; total_market_cap: float; total_dollar_volume: float
+    avg_change_percent: float; items: list[HeatmapItemModel]
 
 
 class HeatmapSectorModel(BaseModel):
     name: str; total_market_cap: float; total_dollar_volume: float
     avg_change_percent: float; items: list[HeatmapItemModel]
+    industries: list[HeatmapIndustryModel] = Field(default_factory=list)
 
 
 class HeatmapResponse(BaseModel):
     preset_id: str; preset_name: str; kind: str; updated_at: int
     total_items: int; sectors: list[HeatmapSectorModel]
+
+
+class HeatmapSparklineItemModel(BaseModel):
+    symbol: str; prev_close: float | None = None; closes: list[float] = Field(default_factory=list)
+
+
+class HeatmapSparklinesResponse(BaseModel):
+    period: str; items: dict[str, HeatmapSparklineItemModel]
 
 
 class ScreenerRowModel(BaseModel):

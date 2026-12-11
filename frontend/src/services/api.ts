@@ -1,7 +1,8 @@
 import type {
   AggregatedNewsResponse, AlertChannels, AlertCondition, AlertLogItem, AlertRule,
   BacktestRunRecord, BarsResponse, CalendarResponse, DrawingObject, DrawingPoint, DrawingStyle,
-  FundamentalsResponse, HeatmapPreset, HeatmapResponse, IndicatorConfig, IndicatorTemplateRecord,
+  FundamentalsResponse, HeatmapPerfPeriod, HeatmapPreset, HeatmapResponse, HeatmapSparklinesResponse,
+  IndicatorConfig, IndicatorTemplateRecord,
   LayoutConfig, LayoutRecord, MarketEvent, PaperAccountSnapshot, PersistableDrawingTool,
   QuantBacktestResponse, QuantBot, QuantCredentialStatus, QuantDashboardSnapshot, QuantEnv,
   QuantExecutionMode, QuantGlobalConfig, QuantGridRecommendation, QuantHistorySyncStatus,
@@ -155,8 +156,10 @@ export const api = {
   getMarketCalendar: (scope: "watchlist" | "core" = "watchlist") => request<CalendarResponse>(`/api/market/calendar?scope=${enc(scope)}`),
   getMarketNews: (scope: "watchlist" | "symbol" = "watchlist", symbol = "AAPL") =>
     request<AggregatedNewsResponse>(`/api/market/news?scope=${enc(scope)}&symbol=${enc(symbol)}`),
-  getMarketHeatmap: (preset = "sp_core", groupId = "all") =>
+  getMarketHeatmap: (preset = "sp500", groupId = "all") =>
     request<HeatmapResponse>(`/api/market/heatmap?preset=${enc(preset)}&group_id=${enc(groupId)}`),
+  getHeatmapSparklines: (symbols: string[], period: HeatmapPerfPeriod = "1d") =>
+    request<HeatmapSparklinesResponse>(`/api/market/heatmap/sparklines?symbols=${enc(symbols.join(","))}&period=${enc(period)}`),
   listHeatmapPresets: () => request<HeatmapPreset[]>("/api/heatmaps"),
   createHeatmapPreset: (name: string, symbols: string[]) => jsonReq<HeatmapPreset>("/api/heatmaps", "POST", { name, symbols }),
   updateHeatmapPreset: (id: string, payload: { name?: string; symbols?: string[] }) => jsonReq<HeatmapPreset>(`/api/heatmaps/${enc(id)}`, "PUT", payload),
