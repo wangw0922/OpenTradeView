@@ -4,6 +4,7 @@ import { useShallow } from "zustand/react/shallow";
 import { api } from "../services/api";
 import { useAppStore } from "../store/useAppStore";
 import type { ColorScheme, MarketBreadthPair, MarketIndexCard, MarketOverviewResponse } from "../types/market";
+import { isTabHidden } from "../utils/tabVisibility";
 
 const ET_TIME_FMT = new Intl.DateTimeFormat("en-US", {
   timeZone: "America/New_York",
@@ -292,6 +293,7 @@ export function MarketOverviewPanel({ embeddedInHeatmap = false }: { embeddedInH
   useEffect(() => {
     void loadOverview(false);
     const timer = window.setInterval(() => {
+      if (isTabHidden()) return;
       void loadOverview(false);
     }, 60_000);
     return () => window.clearInterval(timer);
