@@ -200,6 +200,18 @@ export interface HeatmapSector {
 export interface HeatmapResponse { preset_id: string; preset_name: string; kind: string; updated_at: number; total_items: number; sectors: HeatmapSector[]; }
 export interface HeatmapSparklineItem { symbol: string; prev_close: number | null; closes: number[]; }
 export interface HeatmapSparklinesResponse { period: string; items: Record<string, HeatmapSparklineItem>; }
+export interface MarketIndexCandle { ts: number; open: number; high: number; low: number; close: number; volume: number; }
+export interface MarketIndexCard {
+  symbol: string; etf_symbol: string; name: string; date_label: string;
+  price: number | null; prev_close: number | null; change: number | null;
+  change_percent: number; rel_volume: number | null; candles: MarketIndexCandle[];
+}
+export interface MarketBreadthPair { up_count: number; down_count: number; up_pct: number; down_pct: number; total: number; }
+export interface MarketBreadth {
+  advancing: MarketBreadthPair; new_high_low: MarketBreadthPair; sma50: MarketBreadthPair; sma200: MarketBreadthPair;
+  bull_pct: number; bear_pct: number; sentiment_series: number[];
+}
+export interface MarketOverviewResponse { updated_at: number; indices: MarketIndexCard[]; breadth: MarketBreadth; }
 export interface ScreenerRow { symbol: string; name: string; sector: string; price: number | null; change_percent: number | null; amplitude_pct: number | null; volume: number | null; dollar_volume: number | null; market_cap: number | null; pe_ratio: number | null; rsi14: number | null; }
 export interface ScreenerResponse { pool: string; updated_at: number; items: ScreenerRow[]; }
 export interface CalendarEventItem extends MarketEvent { symbol: string; name: string; }

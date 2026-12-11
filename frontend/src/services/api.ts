@@ -3,7 +3,7 @@ import type {
   BacktestRunRecord, BarsResponse, CalendarResponse, DrawingObject, DrawingPoint, DrawingStyle,
   FundamentalsResponse, HeatmapPerfPeriod, HeatmapPreset, HeatmapResponse, HeatmapSparklinesResponse,
   IndicatorConfig, IndicatorTemplateRecord,
-  LayoutConfig, LayoutRecord, MarketEvent, PaperAccountSnapshot, PersistableDrawingTool,
+  LayoutConfig, LayoutRecord, MarketEvent, MarketOverviewResponse, PaperAccountSnapshot, PersistableDrawingTool,
   QuantBacktestResponse, QuantBot, QuantCredentialStatus, QuantDashboardSnapshot, QuantEnv,
   QuantExecutionMode, QuantGlobalConfig, QuantGridRecommendation, QuantHistorySyncStatus,
   QuantInstrumentMode, QuantInstrumentRule, QuantLeverageMode, QuantStrategyType,
@@ -160,6 +160,8 @@ export const api = {
     request<HeatmapResponse>(`/api/market/heatmap?preset=${enc(preset)}&group_id=${enc(groupId)}`),
   getHeatmapSparklines: (symbols: string[], period: HeatmapPerfPeriod = "1d") =>
     request<HeatmapSparklinesResponse>(`/api/market/heatmap/sparklines?symbols=${enc(symbols.join(","))}&period=${enc(period)}`),
+  getMarketOverview: (refresh = false) =>
+    request<MarketOverviewResponse>(`/api/market/overview${refresh ? "?refresh=true" : ""}`),
   listHeatmapPresets: () => request<HeatmapPreset[]>("/api/heatmaps"),
   createHeatmapPreset: (name: string, symbols: string[]) => jsonReq<HeatmapPreset>("/api/heatmaps", "POST", { name, symbols }),
   updateHeatmapPreset: (id: string, payload: { name?: string; symbols?: string[] }) => jsonReq<HeatmapPreset>(`/api/heatmaps/${enc(id)}`, "PUT", payload),

@@ -19,12 +19,14 @@ from app.db import get_db
 from app.models import (
     AggregatedNewsItemModel, AggregatedNewsResponse, CalendarDayGroupModel, CalendarEventItemModel,
     CalendarResponse, HeatmapIndustryModel, HeatmapItemModel, HeatmapPresetModel, HeatmapResponse,
-    HeatmapSectorModel, HeatmapSparklineItemModel, HeatmapSparklinesResponse,
+    HeatmapSectorModel, HeatmapSparklineItemModel, HeatmapSparklinesResponse, MarketOverviewResponse,
     ScreenerResponse, ScreenerRowModel,
 )
 from app.providers.base import MarketDataProvider
 from app.providers.composite import CompositeMarketDataProvider
-from app.providers.market_map import FULL_MAP_PRESETS, fetch_tv_market_map, fetch_yahoo_sparklines, normalize_tv_ticker
+from app.providers.market_map import (
+    FULL_MAP_PRESETS, fetch_market_overview, fetch_tv_market_map, fetch_yahoo_sparklines, normalize_tv_ticker,
+)
 from app.providers.yahoo import YahooProvider
 from app.sessions import is_crypto_symbol
 
@@ -63,6 +65,7 @@ class MarketHubService:
         self._snap_cache: TTLCache[str, _SymbolSnap] = TTLCache(maxsize=512, default_ttl=120)
         self._full_map_cache: TTLCache[str, HeatmapResponse] = TTLCache(maxsize=16, default_ttl=60)
         self._spark_cache: TTLCache[str, HeatmapSparklineItemModel] = TTLCache(maxsize=1024, default_ttl=180)
+        self._overview_cache: TTLCache[str, MarketOverviewResponse] = TTLCache(maxsize=4, default_ttl=45)
         self._news_cache: TTLCache[str, AggregatedNewsResponse] = TTLCache(maxsize=128, default_ttl=300)
         self._calendar_cache: TTLCache[str, CalendarResponse] = TTLCache(maxsize=32, default_ttl=900)
         self._dl_sem = asyncio.Semaphore(2)
@@ -348,6 +351,13 @@ class MarketHubService:
             except Exception:
                 pass
         return HeatmapSparklinesResponse(period=period, items=items)
+
+    async def get_market_overview(self, refresh: bool = False) -> MarketOverviewResponse:
+        if not refresh and (cached := self._overview_cache.get("us")) is not None:
+            return cached
+        overview = await fetch_market_overview()
+        self._overview_cache.set("us", overview)
+        return overview
 
     async def get_calendar(self, scope: str = "watchlist") -> CalendarResponse:
         if (cached := self._calendar_cache.get(scope)) is not None:

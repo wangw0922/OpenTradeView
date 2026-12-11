@@ -23,12 +23,13 @@ const PineInputsModal = lazy(() => import("./components/PineInputsModal").then((
 const ChartSettingsModal = lazy(() => import("./components/ChartSettingsModal").then((m) => ({ default: m.ChartSettingsModal })));
 const CompareSymbolModal = lazy(() => import("./components/CompareSymbolModal").then((m) => ({ default: m.CompareSymbolModal })));
 const MarketHeatmapView = lazy(() => import("./components/MarketHeatmapView").then((m) => ({ default: m.MarketHeatmapView })));
+const MarketOverviewPanel = lazy(() => import("./components/MarketOverviewPanel").then((m) => ({ default: m.MarketOverviewPanel })));
 const QuantConsoleView = lazy(() => import("./components/QuantConsoleView").then((m) => ({ default: m.QuantConsoleView })));
 
 export default function App() {
   const activePane = useActivePane();
   const {
-    authChecked, authRequired, authenticated, panes, watchlist, selectedDrawingId, heatmapFullscreen, quantFullscreen, activeWatchlistGroupId,
+    authChecked, authRequired, authenticated, panes, watchlist, selectedDrawingId, marketOverviewOpen, heatmapFullscreen, quantFullscreen, activeWatchlistGroupId,
     searchModalOpen, indicatorModalOpen, pineImportModalOpen, editingInputsScriptId, chartSettingsModalOpen, compareModalOpen,
     checkAuth, loadWatchlist, loadWatchlistGroups, loadHeatmapPresets, bootstrapDefaultLayout,
     loadAlerts, loadScripts, loadIndicatorTemplates, loadPaperAccount,
@@ -39,7 +40,7 @@ export default function App() {
     useShallow((s) => ({
       authChecked: s.authChecked, authRequired: s.authRequired, authenticated: s.authenticated,
       panes: s.panes, watchlist: s.watchlist, selectedDrawingId: s.selectedDrawingId,
-      heatmapFullscreen: s.heatmapFullscreen, quantFullscreen: s.quantFullscreen, activeWatchlistGroupId: s.activeWatchlistGroupId,
+      marketOverviewOpen: s.marketOverviewOpen, heatmapFullscreen: s.heatmapFullscreen, quantFullscreen: s.quantFullscreen, activeWatchlistGroupId: s.activeWatchlistGroupId,
       searchModalOpen: s.searchModalOpen, indicatorModalOpen: s.indicatorModalOpen,
       pineImportModalOpen: s.pineImportModalOpen, editingInputsScriptId: s.editingInputsScriptId,
       chartSettingsModalOpen: s.chartSettingsModalOpen, compareModalOpen: s.compareModalOpen,
@@ -179,6 +180,13 @@ export default function App() {
       <main className="relative flex-1 min-h-0 flex overflow-hidden">
         <LeftDrawingBar />
         <div className="relative flex-1 min-w-0 h-full flex flex-col">
+          {marketOverviewOpen && (
+            <Suspense fallback={null}>
+              <div className="max-h-[42vh] overflow-y-auto shrink-0">
+                <MarketOverviewPanel />
+              </div>
+            </Suspense>
+          )}
           <div className="relative flex-1 min-h-0 flex">
             <MultiChartGrid />
             <DrawingPropertyBar />
