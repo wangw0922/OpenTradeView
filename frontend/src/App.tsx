@@ -13,8 +13,10 @@ import { RightWatchlistPanel } from "./components/RightWatchlistPanel";
 import { TopToolbar } from "./components/TopToolbar";
 import { api, createQuoteSocket } from "./services/api";
 import { useActivePane, useAppStore } from "./store/useAppStore";
-import type { AlertToastPayload, Bar } from "./types/market";
+import type { AlertToastPayload, Bar, Quote } from "./types/market";
 import { playAlertSound } from "./utils/sound";
+import { subscribeTabVisibility } from "./utils/tabVisibility";
+import { type AppRouteState, buildDocumentTitle, buildRouteUrl, parseUrlToRoute } from "./utils/urlRouter";
 
 const SymbolSearchModal = lazy(() => import("./components/SymbolSearchModal").then((m) => ({ default: m.SymbolSearchModal })));
 const IndicatorModal = lazy(() => import("./components/IndicatorModal").then((m) => ({ default: m.IndicatorModal })));
@@ -29,17 +31,18 @@ const QuantConsoleView = lazy(() => import("./components/QuantConsoleView").then
 export default function App() {
   const activePane = useActivePane();
   const {
-    authChecked, authRequired, authenticated, panes, watchlist, selectedDrawingId, marketOverviewOpen, heatmapFullscreen, quantFullscreen, activeWatchlistGroupId,
+    authChecked, authRequired, authenticated, panes, watchlist, quotes, splitMode, selectedDrawingId, marketOverviewOpen, heatmapFullscreen, quantFullscreen, activeWatchlistGroupId,
     searchModalOpen, indicatorModalOpen, pineImportModalOpen, editingInputsScriptId, chartSettingsModalOpen, compareModalOpen,
     checkAuth, loadWatchlist, loadWatchlistGroups, loadHeatmapPresets, bootstrapDefaultLayout,
     loadAlerts, loadScripts, loadIndicatorTemplates, loadPaperAccount,
-    upsertQuote, upsertLiveBar, setStreamStatus, pushAlertToast, setQuantRunningCount, bumpQuantUpdateSeq, showToast,
+    upsertQuotesBatch, upsertLiveBar, setStreamStatus, pushAlertToast, setQuantRunningCount, bumpQuantUpdateSeq, showToast,
     setSearchModalOpen, setPineImportModalOpen, setEditingInputsScriptId, setChartSettingsModalOpen,
-    setCompareModalOpen, setHeatmapFullscreen, setQuantFullscreen, setActiveTool, deleteDrawing, undoDrawing, redoDrawing, exitReplay,
+    setCompareModalOpen, setMarketOverviewOpen, setHeatmapFullscreen, setQuantFullscreen, setSplitMode, setSymbol, setInterval, setSessionMode,
+    setActiveTool, deleteDrawing, undoDrawing, redoDrawing, exitReplay,
   } = useAppStore(
     useShallow((s) => ({
       authChecked: s.authChecked, authRequired: s.authRequired, authenticated: s.authenticated,
-      panes: s.panes, watchlist: s.watchlist, selectedDrawingId: s.selectedDrawingId,
+      panes: s.panes, watchlist: s.watchlist, quotes: s.quotes, splitMode: s.splitMode, selectedDrawingId: s.selectedDrawingId,
       marketOverviewOpen: s.marketOverviewOpen, heatmapFullscreen: s.heatmapFullscreen, quantFullscreen: s.quantFullscreen, activeWatchlistGroupId: s.activeWatchlistGroupId,
       searchModalOpen: s.searchModalOpen, indicatorModalOpen: s.indicatorModalOpen,
       pineImportModalOpen: s.pineImportModalOpen, editingInputsScriptId: s.editingInputsScriptId,
@@ -47,25 +50,47 @@ export default function App() {
       checkAuth: s.checkAuth, loadWatchlist: s.loadWatchlist, loadWatchlistGroups: s.loadWatchlistGroups,
       loadHeatmapPresets: s.loadHeatmapPresets, bootstrapDefaultLayout: s.bootstrapDefaultLayout,
       loadAlerts: s.loadAlerts, loadScripts: s.loadScripts, loadIndicatorTemplates: s.loadIndicatorTemplates,
-      loadPaperAccount: s.loadPaperAccount, upsertQuote: s.upsertQuote, upsertLiveBar: s.upsertLiveBar,
+      loadPaperAccount: s.loadPaperAccount, upsertQuotesBatch: s.upsertQuotesBatch, upsertLiveBar: s.upsertLiveBar,
       setStreamStatus: s.setStreamStatus, pushAlertToast: s.pushAlertToast,
       setQuantRunningCount: s.setQuantRunningCount, bumpQuantUpdateSeq: s.bumpQuantUpdateSeq, showToast: s.showToast,
       setSearchModalOpen: s.setSearchModalOpen, setPineImportModalOpen: s.setPineImportModalOpen,
       setEditingInputsScriptId: s.setEditingInputsScriptId, setChartSettingsModalOpen: s.setChartSettingsModalOpen,
-      setCompareModalOpen: s.setCompareModalOpen, setHeatmapFullscreen: s.setHeatmapFullscreen, setQuantFullscreen: s.setQuantFullscreen,
+      setCompareModalOpen: s.setCompareModalOpen, setMarketOverviewOpen: s.setMarketOverviewOpen,
+      setHeatmapFullscreen: s.setHeatmapFullscreen, setQuantFullscreen: s.setQuantFullscreen,
+      setSplitMode: s.setSplitMode, setSymbol: s.setSymbol, setInterval: s.setInterval, setSessionMode: s.setSessionMode,
       setActiveTool: s.setActiveTool, deleteDrawing: s.deleteDrawing, undoDrawing: s.undoDrawing,
       redoDrawing: s.redoDrawing, exitReplay: s.exitReplay,
     }))
   );
 
+  const routeReadyRef = useRef(false);
+  const isApplyingPopstateRef = useRef(false);
+
   useEffect(() => { void checkAuth(); }, [checkAuth]);
 
   useEffect(() => {
     if (!authChecked || (authRequired && !authenticated)) return;
+    const initialRoute = parseUrlToRoute(window.location.pathname, window.location.search);
     void loadWatchlist();
     void loadWatchlistGroups();
     void loadHeatmapPresets();
-    void bootstrapDefaultLayout();
+    void bootstrapDefaultLayout(initialRoute).finally(() => {
+      const st = useAppStore.getState();
+      const pane = st.panes.find((p) => p.id === st.activePaneId) ?? st.panes[0];
+      const view = st.quantFullscreen ? "quant" : st.heatmapFullscreen ? "heatmap" : "chart";
+      const canonical = buildRouteUrl({
+        view,
+        symbol: pane?.symbol ?? "AAPL",
+        interval: pane?.interval ?? "5m",
+        sessionMode: pane?.sessionMode ?? "eth",
+        overview: st.marketOverviewOpen,
+        splitMode: st.splitMode,
+      });
+      if (window.location.pathname + window.location.search !== canonical) {
+        window.history.replaceState(null, "", canonical);
+      }
+      routeReadyRef.current = true;
+    });
     void loadAlerts();
     void loadScripts();
     void loadIndicatorTemplates();
@@ -78,6 +103,8 @@ export default function App() {
   ]);
 
   const sockRef = useRef<ReturnType<typeof createQuoteSocket> | null>(null);
+  const quoteBufferRef = useRef<Map<string, Quote>>(new Map());
+  const quoteFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const subscribedSymbolsKey = useMemo(() => {
     const ordered: string[] = [];
@@ -104,10 +131,21 @@ export default function App() {
 
   useEffect(() => {
     if (!authChecked || (authRequired && !authenticated)) return;
+    const flushQuotes = () => {
+      quoteFlushTimerRef.current = null;
+      if (quoteBufferRef.current.size === 0) return;
+      const batch = Array.from(quoteBufferRef.current.values());
+      quoteBufferRef.current.clear();
+      upsertQuotesBatch(batch);
+    };
     const sock = createQuoteSocket(
       (msg) => {
-        if (msg.type === "quote" && msg.data) upsertQuote(msg.data);
-        else if (msg.type === "bar" && msg.symbol && msg.interval && msg.bar) upsertLiveBar(msg.symbol, msg.interval, msg.bar as Bar);
+        if (msg.type === "quote" && msg.data) {
+          quoteBufferRef.current.set(msg.data.symbol, msg.data);
+          if (!quoteFlushTimerRef.current) {
+            quoteFlushTimerRef.current = setTimeout(flushQuotes, 300);
+          }
+        } else if (msg.type === "bar" && msg.symbol && msg.interval && msg.bar) upsertLiveBar(msg.symbol, msg.interval, msg.bar as Bar);
         else if (msg.type === "stream_status") {
           setStreamStatus({
             ...(msg.mode ? { mode: msg.mode } : {}),
@@ -127,8 +165,101 @@ export default function App() {
       (connected) => setStreamStatus({ connected, ...(!connected ? { mode: "reconnecting" } : {}) })
     );
     sockRef.current = sock;
-    return () => { sock.close(); if (sockRef.current === sock) sockRef.current = null; };
-  }, [authChecked, authRequired, authenticated, upsertQuote, upsertLiveBar, setStreamStatus, pushAlertToast, bumpQuantUpdateSeq, showToast]);
+    return () => {
+      if (quoteFlushTimerRef.current) { clearTimeout(quoteFlushTimerRef.current); quoteFlushTimerRef.current = null; }
+      quoteBufferRef.current.clear();
+      sock.close();
+      if (sockRef.current === sock) sockRef.current = null;
+    };
+  }, [authChecked, authRequired, authenticated, upsertQuotesBatch, upsertLiveBar, setStreamStatus, pushAlertToast, bumpQuantUpdateSeq, showToast]);
+
+  useEffect(() => {
+    if (!authChecked || (authRequired && !authenticated)) return;
+    let hideTimer: ReturnType<typeof setTimeout> | null = null;
+    const unsub = subscribeTabVisibility((hidden) => {
+      if (hidden) {
+        if (hideTimer) clearTimeout(hideTimer);
+        hideTimer = setTimeout(() => {
+          hideTimer = null;
+          sockRef.current?.pause();
+          useAppStore.getState().hibernateBackgroundTab();
+        }, 15_000);
+      } else {
+        if (hideTimer) { clearTimeout(hideTimer); hideTimer = null; }
+        sockRef.current?.resume();
+        useAppStore.getState().resumeForegroundTab();
+      }
+    });
+    return () => {
+      if (hideTimer) clearTimeout(hideTimer);
+      unsub();
+    };
+  }, [authChecked, authRequired, authenticated]);
+
+  const currentRouteState = useMemo<AppRouteState>(() => ({
+    view: quantFullscreen ? "quant" : heatmapFullscreen ? "heatmap" : "chart",
+    symbol: activePane.symbol,
+    interval: activePane.interval,
+    sessionMode: activePane.sessionMode,
+    overview: marketOverviewOpen,
+    splitMode,
+  }), [quantFullscreen, heatmapFullscreen, activePane.symbol, activePane.interval, activePane.sessionMode, marketOverviewOpen, splitMode]);
+
+  useEffect(() => {
+    const activeQuote = quotes[currentRouteState.symbol] ?? null;
+    document.title = buildDocumentTitle(currentRouteState, activeQuote);
+  }, [currentRouteState, quotes]);
+
+  useEffect(() => {
+    if (!authChecked || (authRequired && !authenticated)) return;
+    if (!routeReadyRef.current || isApplyingPopstateRef.current) return;
+    const nextUrl = buildRouteUrl(currentRouteState);
+    if (window.location.pathname + window.location.search !== nextUrl) {
+      window.history.pushState(null, "", nextUrl);
+    }
+  }, [authChecked, authRequired, authenticated, currentRouteState]);
+
+  useEffect(() => {
+    if (!authChecked || (authRequired && !authenticated)) return;
+    const onPopState = () => {
+      const parsed = parseUrlToRoute(window.location.pathname, window.location.search);
+      if (!parsed.hasExplicitRoute) return;
+      isApplyingPopstateRef.current = true;
+      try {
+        const st = useAppStore.getState();
+        const pane = st.panes.find((p) => p.id === st.activePaneId) ?? st.panes[0];
+        if (parsed.view === "heatmap") {
+          if (!st.heatmapFullscreen) setHeatmapFullscreen(true);
+          if (st.quantFullscreen) setQuantFullscreen(false);
+          if (typeof parsed.overview === "boolean" && st.marketOverviewOpen !== parsed.overview) setMarketOverviewOpen(parsed.overview);
+        } else if (parsed.view === "quant") {
+          if (!st.quantFullscreen) setQuantFullscreen(true);
+          if (st.heatmapFullscreen) setHeatmapFullscreen(false);
+        } else {
+          if (st.heatmapFullscreen) setHeatmapFullscreen(false);
+          if (st.quantFullscreen) setQuantFullscreen(false);
+          if (typeof parsed.overview === "boolean" && st.marketOverviewOpen !== parsed.overview) {
+            setMarketOverviewOpen(parsed.overview);
+          } else if (parsed.overview === undefined && st.marketOverviewOpen) {
+            setMarketOverviewOpen(false);
+          }
+          if (parsed.splitMode && st.splitMode !== parsed.splitMode) setSplitMode(parsed.splitMode);
+          if (parsed.symbol && pane?.symbol !== parsed.symbol) setSymbol(parsed.symbol);
+          if (parsed.interval && pane?.interval !== parsed.interval) setInterval(parsed.interval);
+          if (parsed.sessionMode && pane?.sessionMode !== parsed.sessionMode) setSessionMode(parsed.sessionMode);
+        }
+      } finally {
+        window.setTimeout(() => {
+          isApplyingPopstateRef.current = false;
+        }, 0);
+      }
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, [
+    authChecked, authRequired, authenticated,
+    setHeatmapFullscreen, setQuantFullscreen, setMarketOverviewOpen, setSplitMode, setSymbol, setInterval, setSessionMode,
+  ]);
 
   useEffect(() => {
     if (!sockRef.current) return;

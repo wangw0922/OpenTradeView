@@ -226,7 +226,7 @@ describe("实时行情状态与增量 K 线 Store", () => {
       expect(useAppStore.getState().mountedScripts[0].tables[0].cells[0][1].text).toBe("40.80");
       expect(runSpy).toHaveBeenCalledTimes(0);
 
-      await vi.advanceTimersByTimeAsync(2100);
+      await vi.advanceTimersByTimeAsync(4100);
       expect(runSpy).toHaveBeenCalledTimes(1);
       const afterFirst = useAppStore.getState().mountedScripts[0];
       expect(afterFirst.tables[0].cells[0][1].text).toBe("41.55");
@@ -242,12 +242,12 @@ describe("实时行情状态与增量 K 线 Store", () => {
 
       // 3. 非活动标的、隐藏脚本或回放模式下不触发重算
       useAppStore.getState().upsertLiveBar("NVDA", "5m", { ts: 1764700800, open: 100, high: 101, low: 99, close: 100.5, volume: 10, session: "overnight", trade_date: "2026-12-04" });
-      await vi.advanceTimersByTimeAsync(2200);
+      await vi.advanceTimersByTimeAsync(4200);
       expect(runSpy).toHaveBeenCalledTimes(2);
 
       useAppStore.setState((s) => ({ mountedScripts: s.mountedScripts.map((m) => ({ ...m, visible: false })) }));
       useAppStore.getState().upsertLiveBar("SOXL", "5m", { ts: 1764700800, open: 41.55, high: 42.5, low: 41.5, close: 42.4, volume: 500, session: "overnight", trade_date: "2026-12-04" });
-      await vi.advanceTimersByTimeAsync(2200);
+      await vi.advanceTimersByTimeAsync(4200);
       expect(runSpy).toHaveBeenCalledTimes(2);
 
       useAppStore.setState((s) => ({
@@ -255,7 +255,7 @@ describe("实时行情状态与增量 K 线 Store", () => {
         replay: { ...s.replay, active: true, paneId: pane.id, cutoffIndex: 1 },
       }));
       useAppStore.getState().upsertLiveBar("SOXL", "5m", { ts: 1764701100, open: 42.4, high: 43, low: 42, close: 42.9, volume: 100, session: "overnight", trade_date: "2026-12-04" });
-      await vi.advanceTimersByTimeAsync(2200);
+      await vi.advanceTimersByTimeAsync(4200);
       expect(runSpy).toHaveBeenCalledTimes(2);
     } finally {
       runSpy.mockRestore();
@@ -265,6 +265,111 @@ describe("实时行情状态与增量 K 线 Store", () => {
         mountedScripts: origState.mountedScripts,
         replay: origState.replay,
         panes: origState.panes,
+      });
+    }
+  });
+
+  it("upsertQuotesBatch 合并更新并跳过完全未变的重复行情推送", () => {
+    const base: Quote = {
+      symbol: "MSFT",
+      name: "Microsoft",
+      price: 420.5,
+      prev_close: 418.0,
+      change: 2.5,
+      change_percent: 0.6,
+      market_type: "us_equity",
+      session: "regular",
+      session_label: "盘中",
+      currency: "USD",
+      updated_at: 1764700100,
+    };
+    useAppStore.getState().upsertQuotesBatch([base]);
+    const refAfterFirst = useAppStore.getState().quotes;
+    expect(refAfterFirst["MSFT"]?.price).toBe(420.5);
+
+    // 价格/涨跌/成交量完全相同且时间戳不领先 -> 应跳过 set()，保持 quotes 引用不变
+    useAppStore.getState().upsertQuotesBatch([{ ...base, updated_at: 1764700105 }]);
+    expect(useAppStore.getState().quotes).toBe(refAfterFirst);
+
+    // 批量传入多个标的
+    useAppStore.getState().upsertQuotesBatch([
+      { ...base, price: 421.0, change: 3.0, change_percent: 0.72, updated_at: 1764700110 },
+      { ...base, symbol: "QQQ", name: "Invesco QQQ", price: 510.2, updated_at: 1764700110 },
+    ]);
+    expect(useAppStore.getState().quotes["MSFT"]?.price).toBe(421.0);
+    expect(useAppStore.getState().quotes["QQQ"]?.price).toBe(510.2);
+  });
+
+  it("后台休眠裁剪超过 120 根的 K 线和 Pine 重绘数组并在回前台时触发恢复，且单窗格最多保留 3000 根", async () => {
+    const origState = useAppStore.getState();
+    const origPane = origState.panes[0];
+    const bars3005: Bar[] = Array.from({ length: 3005 }, (_, i) => ({
+      ts: 1764000000 + i * 300,
+      open: 100,
+      high: 101,
+      low: 99,
+      close: 100.5,
+      volume: 10,
+      session: "regular",
+      trade_date: "2026-12-01",
+    }));
+
+    const loadSpy = vi.spyOn(useAppStore.getState(), "loadAllPanesData").mockResolvedValue(undefined);
+    try {
+      useAppStore.setState((s) => ({
+        panes: s.panes.map((p, idx) => (idx === 0 ? { ...p, symbol: "SPY", interval: "5m", bars: bars3005 } : p)),
+        mountedScripts: [
+          {
+            id: "s1",
+            scriptId: "s1",
+            name: "Test Pine",
+            shortTitle: "Test",
+            visible: true,
+            overlay: true,
+            running: false,
+            error: null,
+            inputs: {},
+            inputMetas: [],
+            plots: [{ title: "P", color: "#fff", pane: "main", data: [{ time: 1764000000, value: 100 }] }],
+            fills: [],
+            bgcolors: [],
+            barcolors: [],
+            shapes: [],
+            lines: [],
+            labels: [],
+            boxes: [],
+            tables: [],
+            markers: [],
+          },
+        ],
+      }));
+
+      // liveBar 追加触发 MAX_PANE_BARS = 3000 上限截断
+      useAppStore.getState().upsertLiveBar("SPY", "5m", {
+        ts: bars3005[bars3005.length - 1].ts + 300,
+        open: 101,
+        high: 102,
+        low: 100,
+        close: 101.5,
+        volume: 50,
+        session: "regular",
+        trade_date: "2026-12-02",
+      });
+      expect(useAppStore.getState().panes[0].bars).toHaveLength(3000);
+
+      // 休眠：裁剪至最后 120 根，清空 Pine 重数组
+      useAppStore.getState().hibernateBackgroundTab();
+      expect(useAppStore.getState().panes[0].bars).toHaveLength(120);
+      expect(useAppStore.getState().mountedScripts[0].plots).toHaveLength(0);
+
+      // 回前台：触发 loadAllPanesData 恢复
+      useAppStore.getState().resumeForegroundTab();
+      expect(loadSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      loadSpy.mockRestore();
+      useAppStore.setState({
+        panes: origState.panes.map((p, idx) => (idx === 0 ? origPane : p)),
+        mountedScripts: origState.mountedScripts,
       });
     }
   });

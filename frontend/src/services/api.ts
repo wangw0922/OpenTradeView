@@ -283,6 +283,7 @@ export function createQuoteSocket(
   const wsUrl = `${window.location.protocol === "https:" ? "wss:" : "ws:"}//${window.location.host}/ws/quotes`;
   let ws: WebSocket | null = null;
   let closedByUser = false;
+  let paused = false;
   let attempt = 0;
   let lastSub: { symbols: string[]; active_symbol: string; interval: string; active_panes?: Array<{ symbol: string; interval: string }> } | null = null;
   let reconnectTimer: number | undefined;
@@ -297,7 +298,7 @@ export function createQuoteSocket(
   };
 
   const connect = () => {
-    if (closedByUser) return;
+    if (closedByUser || paused) return;
     ws = new WebSocket(wsUrl);
     ws.onopen = () => {
       attempt = 0;
@@ -320,8 +321,8 @@ export function createQuoteSocket(
     ws.onclose = (ev) => {
       clearTimers();
       onConnectionChange?.(false);
-      // 1008 鉴权拒绝不无限死循环重连
-      if (!closedByUser && ev.code !== 1008) {
+      // 1008 鉴权拒绝或主动休眠暂停时不重连
+      if (!closedByUser && !paused && ev.code !== 1008) {
         const delay = Math.min(15_000, 1000 * Math.pow(2, Math.min(attempt++, 4)));
         reconnectTimer = window.setTimeout(connect, delay);
       }
@@ -334,10 +335,30 @@ export function createQuoteSocket(
       lastSub = { symbols, active_symbol: activeSymbol, interval, ...(activePanes?.length ? { active_panes: activePanes } : {}) };
       if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ action: "subscribe", ...lastSub }));
     },
+    pause() {
+      if (paused || closedByUser) return;
+      paused = true;
+      clearTimers();
+      const cur = ws;
+      ws = null;
+      cur?.close();
+    },
+    resume() {
+      if (!paused || closedByUser) return;
+      paused = false;
+      attempt = 0;
+      connect();
+    },
+    isPaused() {
+      return paused;
+    },
     close() {
       closedByUser = true;
+      paused = false;
       clearTimers();
-      ws?.close();
+      const cur = ws;
+      ws = null;
+      cur?.close();
     },
   };
 }

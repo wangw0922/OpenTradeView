@@ -7,6 +7,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { api } from "../services/api";
 import { useAppStore } from "../store/useAppStore";
+import { isTabHidden } from "../utils/tabVisibility";
 import type {
   BacktestEquityPoint,
   Interval,
@@ -265,6 +266,7 @@ export function QuantConsoleView() {
   useEffect(() => {
     if (tab !== "workshop" || historyStatus?.status !== "running") return;
     const timer = window.setInterval(() => {
+      if (isTabHidden()) return;
       void loadHistoryStatus(selectedSymbols, interval);
     }, 1500);
     return () => window.clearInterval(timer);

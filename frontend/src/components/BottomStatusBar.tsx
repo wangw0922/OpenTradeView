@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { api } from "../services/api";
 import { useActivePane, useAppStore } from "../store/useAppStore";
+import { useTabHidden } from "../utils/tabVisibility";
 import { AlertCenterPanel } from "./AlertCenterPanel";
 import { BacktestLabPanel } from "./BacktestLabPanel";
 import { PaperTradingPanel } from "./PaperTradingPanel";
@@ -23,23 +24,26 @@ export function BottomStatusBar() {
       setBottomDrawer: s.setBottomDrawer, streamStatus: s.streamStatus,
     }))
   );
+  const tabHidden = useTabHidden();
   const [clock, setClock] = useState("");
   const [expanded, setExpanded] = useState(false);
   const [cacheStats, setCacheStats] = useState<{ total_bars: number; symbols_cached: number } | null>(null);
 
   useEffect(() => {
+    if (tabHidden) return;
     const upd = () => setClock(new Intl.DateTimeFormat("zh-CN", { timeZone: timezone === "local" ? undefined : timezone, hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false }).format(new Date()));
     upd();
     const t = window.setInterval(upd, 1000);
     return () => window.clearInterval(t);
-  }, [timezone]);
+  }, [timezone, tabHidden]);
 
   useEffect(() => {
+    if (tabHidden) return;
     const load = () => { api.getCacheStatus().then(setCacheStats).catch(() => undefined); };
     load();
     const t = window.setInterval(load, 30000);
     return () => window.clearInterval(t);
-  }, []);
+  }, [tabHidden]);
 
   const isLive = streamStatus.connected && streamStatus.mode === "live";
   const isPoll = streamStatus.connected && streamStatus.mode === "polling";

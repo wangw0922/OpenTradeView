@@ -400,6 +400,7 @@ export function RightWatchlistPanel({ embedded = false, onSelectSymbol }: { embe
                         }}
                         onDragEnd={() => { setDraggingSymbol(null); setDropTarget(null); }}
                         onClick={() => { if (sortMode) return; setSymbol(item.symbol); onSelectSymbol?.(); }}
+                        style={{ contentVisibility: "auto", containIntrinsicSize: "auto 44px" }}
                         className={`group px-2 py-2 lg:py-1.5 flex items-center justify-between transition border-t-2 border-b-2 ${dropCls} ${draggingSymbol === item.symbol ? "opacity-40" : ""} ${sortMode ? "cursor-grab active:cursor-grabbing" : "cursor-pointer"} ${item.symbol === symbol ? "bg-[#2962ff24] border-l-2 border-l-[var(--tv-accent)]" : "hover:bg-[var(--tv-panel-hover)]"}`}
                       >
                         <div className="min-w-0 flex items-center gap-1 pr-1.5">

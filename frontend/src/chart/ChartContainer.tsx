@@ -14,6 +14,7 @@ import { DRAWING_TOOL_LABELS, getRequiredPoints, snapToBar } from "../utils/draw
 import { computeIndicatorOutputs } from "../utils/extendedIndicators";
 import { IncrementalIndicatorSession, calcATR, calcBollinger, calcEMA, calcKDJ, calcMACD, calcRSI, calcSMA, calcVWAP, toHeikinAshi, type PointValue, type TailIndicatorSnapshot } from "../utils/indicators";
 import { sliceReplayBars } from "../utils/replayEngine";
+import { useTabHidden } from "../utils/tabVisibility";
 import { computeBarCountdown, formatAxisTickMark, formatBarVolume, formatPrice, formatUnixTime, isVolumeUnavailable } from "../utils/time";
 import { ChartStylePrimitive } from "./ChartStylePrimitive";
 import { chartSyncBus } from "./chartSyncBus";
@@ -28,6 +29,37 @@ const SESSION_BADGE_MAP: Record<string, string> = { overnight: "夜盘", pre: "�
 const MA_COLORS = ["#f59e0b", "#38bdf8", "#a855f7", "#ec4899"];
 const EMA_COLORS = ["#22c55e", "#eab308", "#f97316"];
 const toLinePts = (pts: PointValue[]) => pts.map((p) => ({ time: p.time as Time, value: p.value }));
+
+function readTailLegendCols(ind: { id: string; kind: string; visible: boolean }, snap: TailIndicatorSnapshot | null): Array<{ color: string; value: number }> {
+  if (!snap || !ind.visible) return [];
+  if (ind.kind === "MA") return (snap.ma[ind.id] ?? []).map((pt, i) => ({ color: MA_COLORS[i % MA_COLORS.length], value: pt.value }));
+  if (ind.kind === "EMA") return (snap.ema[ind.id] ?? []).map((pt, i) => ({ color: EMA_COLORS[i % EMA_COLORS.length], value: pt.value }));
+  if (ind.kind === "BOLL") {
+    const b = snap.boll[ind.id];
+    return b ? [{ color: "#06b6d4", value: b.upper.value }, { color: "#f59e0b", value: b.middle.value }, { color: "#06b6d4", value: b.lower.value }] : [];
+  }
+  if (ind.kind === "VWAP") {
+    const pt = snap.vwap[ind.id];
+    return pt ? [{ color: "#eab308", value: pt.value }] : [];
+  }
+  if (ind.kind === "MACD") {
+    const m = snap.macd[ind.id];
+    return m ? [{ color: "#38bdf8", value: m.dif.value }, { color: "#f59e0b", value: m.dea.value }, { color: "#26a69a", value: m.hist.value }] : [];
+  }
+  if (ind.kind === "RSI") {
+    const pt = snap.rsi[ind.id];
+    return pt ? [{ color: "#a855f7", value: pt.value }] : [];
+  }
+  if (ind.kind === "KDJ") {
+    const k = snap.kdj[ind.id];
+    return k ? [{ color: "#facc15", value: k.k.value }, { color: "#38bdf8", value: k.d.value }, { color: "#ec4899", value: k.j.value }] : [];
+  }
+  if (ind.kind === "ATR") {
+    const pt = snap.atr[ind.id];
+    return pt ? [{ color: "#f97316", value: pt.value }] : [];
+  }
+  return [];
+}
 
 function buildStructKey(
   p: { symbol: string; interval: string; chartStyle: string; upColor: string; downColor: string; splitMode: string; isPaneActive: boolean; replayCutoff: number | null; firstTs: number | null },
@@ -69,14 +101,17 @@ export function ChartContainer({ paneId }: { paneId: string }) {
   const paperPriceLinesRef = useRef<IPriceLine[]>([]), lastScreenshotIdRef = useRef(0), seriesStructKeyRef = useRef("");
   const lastBarCountRef = useRef(0), lastBarTsRef = useRef<number | null>(null), prevHistoryKeyRef = useRef(""), prevFirstTsRef = useRef<number | null>(null), prevTotalCountRef = useRef(0), olderLoadAtRef = useRef(0);
   const indSessionRef = useRef<IncrementalIndicatorSession | null>(null), tailUpdatersRef = useRef<Array<(snap: TailIndicatorSnapshot, lastBar: Bar, currentBars: Bar[]) => void>>([]);
+  const tailSnapRef = useRef<TailIndicatorSnapshot | null>(null);
+  const barMapRef = useRef<Map<number, Bar>>(new Map()), barMapMetaRef = useRef<{ len: number; firstTs: number; lastTs: number }>({ len: 0, firstTs: 0, lastTs: 0 });
   const pinePlotEntriesRef = useRef<Array<{ scriptId: string; plotIdx: number; style: string; series: ISeriesApi<SeriesType, Time> }>>([]), pineRevKeyRef = useRef("");
 
+  const tabHidden = useTabHidden();
   const pane = useAppStore((s) => s.panes.find((p) => p.id === paneId) ?? s.panes[0]);
   const liveQuote = useAppStore((s) => s.quotes[pane.symbol]);
   const {
     activePaneId, splitMode, syncOptions, timezone, theme, colorScheme, showSessionHighlight, activeTool, magnetMode, stayInDrawingMode,
     allDrawingsLocked, allDrawingsVisible, visibilityLayers, selectedDrawingId, showEventMarkers, eventsBySymbol, replay, mountedScripts,
-    chartSettings, compareSymbols, paperSnapshot, screenshotRequest, removeCompareSymbol, placePaperOrder, closePaperPosition, showToast,
+    chartSettings, compareSymbols, paperSnapshot, screenshotRequest, heatmapFullscreen, quantFullscreen, removeCompareSymbol, placePaperOrder, closePaperPosition, showToast,
     toggleMountedScriptVisible, unmountScript, setEditingInputsScriptId, importPineFromFile, setActivePane, setActiveTool, setSelectedDrawingId,
     addDrawing, updateDrawing, enterReplayAtIndex, exitReplay, loadOlderPaneBars, toggleIndicator, removeIndicator, setIndicatorModalOpen,
   } = useAppStore(useShallow((s) => ({
@@ -84,7 +119,8 @@ export function ChartContainer({ paneId }: { paneId: string }) {
     showSessionHighlight: s.showSessionHighlight, activeTool: s.activeTool, magnetMode: s.magnetMode, stayInDrawingMode: s.stayInDrawingMode,
     allDrawingsLocked: s.allDrawingsLocked, allDrawingsVisible: s.allDrawingsVisible, visibilityLayers: s.visibilityLayers, selectedDrawingId: s.selectedDrawingId,
     showEventMarkers: s.showEventMarkers, eventsBySymbol: s.eventsBySymbol, replay: s.replay, mountedScripts: s.mountedScripts, chartSettings: s.chartSettings,
-    compareSymbols: s.compareSymbols, paperSnapshot: s.paperSnapshot, screenshotRequest: s.screenshotRequest, removeCompareSymbol: s.removeCompareSymbol,
+    compareSymbols: s.compareSymbols, paperSnapshot: s.paperSnapshot, screenshotRequest: s.screenshotRequest, heatmapFullscreen: s.heatmapFullscreen, quantFullscreen: s.quantFullscreen,
+    removeCompareSymbol: s.removeCompareSymbol,
     placePaperOrder: s.placePaperOrder, closePaperPosition: s.closePaperPosition, showToast: s.showToast, toggleMountedScriptVisible: s.toggleMountedScriptVisible,
     unmountScript: s.unmountScript, setEditingInputsScriptId: s.setEditingInputsScriptId, importPineFromFile: s.importPineFromFile, setActivePane: s.setActivePane,
     setActiveTool: s.setActiveTool, setSelectedDrawingId: s.setSelectedDrawingId, addDrawing: s.addDrawing, updateDrawing: s.updateDrawing,
@@ -102,7 +138,28 @@ export function ChartContainer({ paneId }: { paneId: string }) {
   const bars = useMemo(() => (isReplayPane && replay.cutoffIndex !== null ? sliceReplayBars(rawBars, replay.cutoffIndex) : rawBars), [rawBars, isReplayPane, replay.cutoffIndex]);
   const upColor = chartSettings.customUpColor || (colorScheme === "intl" ? "#26a69a" : "#ef5350");
   const downColor = chartSettings.customDownColor || (colorScheme === "intl" ? "#ef5350" : "#26a69a");
-  const barMap = useMemo(() => new Map(bars.map((b) => [b.ts, b])), [bars]);
+  const barMap = useMemo(() => {
+    const m = barMapRef.current;
+    const prev = barMapMetaRef.current;
+    const len = bars.length;
+    const firstTs = len > 0 ? bars[0].ts : 0;
+    const lastBar = len > 0 ? bars[len - 1] : null;
+    const lastTs = lastBar ? lastBar.ts : 0;
+    const isIncremental =
+      len > 0 &&
+      prev.len > 0 &&
+      firstTs === prev.firstTs &&
+      (len === prev.len || len === prev.len + 1) &&
+      lastTs >= prev.lastTs;
+    if (isIncremental && lastBar) {
+      m.set(lastBar.ts, lastBar);
+    } else {
+      m.clear();
+      for (const b of bars) m.set(b.ts, b);
+    }
+    barMapMetaRef.current = { len, firstTs, lastTs };
+    return m;
+  }, [bars]);
   const pfColumns = useMemo(() => (chartStyle === "point_figure" ? toPointFigureColumns(bars) : []), [bars, chartStyle]);
   const kagiPoints = useMemo(() => (chartStyle === "kagi" ? toKagiPoints(bars) : []), [bars, chartStyle]);
   const displayBars = useMemo(() => {
@@ -199,11 +256,14 @@ export function ChartContainer({ paneId }: { paneId: string }) {
   }, [theme, timezone, interval, chartSettings]);
 
   useEffect(() => {
-    if (!isPaneActive || !chartSettings.showBarCountdown) { setCountdownText(null); return; }
+    if (!isPaneActive || !chartSettings.showBarCountdown || tabHidden || heatmapFullscreen || quantFullscreen) {
+      if (!chartSettings.showBarCountdown || !isPaneActive) setCountdownText(null);
+      return;
+    }
     const tick = () => setCountdownText(computeBarCountdown(interval, Date.now()));
     tick(); const timer = window.setInterval(tick, 1000);
     return () => window.clearInterval(timer);
-  }, [isPaneActive, interval, chartSettings.showBarCountdown]);
+  }, [isPaneActive, interval, chartSettings.showBarCountdown, tabHidden, heatmapFullscreen, quantFullscreen]);
 
   useEffect(() => {
     if (!isPaneActive || !screenshotRequest || screenshotRequest.id === lastScreenshotIdRef.current) return;
@@ -255,6 +315,7 @@ export function ChartContainer({ paneId }: { paneId: string }) {
           (ms as ISeriesApi<"Candlestick", Time>).update({ time: lastDisplay.ts as Time, open: lastDisplay.open, high: lastDisplay.high, low: lastDisplay.low, close: lastDisplay.close, ...(ov ? { color: isHollow ? "transparent" : ov, borderColor: ov, wickColor: ov } : {}) });
         }
         const snap = indSessionRef.current.updateTail(lastBar);
+        tailSnapRef.current = snap;
         for (const fn of tailUpdatersRef.current) fn(snap, lastBar, bars);
         if (pineRevKey !== pineRevKeyRef.current && isPaneActive && visibilityLayers.scriptsAndPositions && bars.length > 0) {
           const firstTs = bars[0].ts, lastTs = lastBar.ts;
@@ -344,6 +405,7 @@ export function ChartContainer({ paneId }: { paneId: string }) {
     const pineEntries: Array<{ scriptId: string; plotIdx: number; style: string; series: ISeriesApi<SeriesType, Time> }> = [];
     const visibleIndicators = visibilityLayers.indicators ? indicators.filter((i) => i.visible) : [];
     indSessionRef.current = new IncrementalIndicatorSession(bars, visibleIndicators);
+    tailSnapRef.current = bars.length > 0 ? indSessionRef.current.updateTail(bars[bars.length - 1]) : null;
     const addLine = (pi: number, color: string, data: PointValue[], lw = 1) => { const s = chart.addSeries(LineSeries, { color, lineWidth: lw as 1 | 2, priceLineVisible: false }, pi); s.setData(toLinePts(data)); added.push(s); return s; };
 
     for (const ind of visibleIndicators.filter((i) => i.pane === "main")) {
@@ -649,12 +711,18 @@ export function ChartContainer({ paneId }: { paneId: string }) {
   const tone = !hoverBar || hoverBar.close >= hoverBar.open ? "text-[#26a69a]" : "text-[#ef5350]";
   const markPrice = liveQuote?.price ?? bars[bars.length - 1]?.close ?? null, requiredPts = getRequiredPoints(activeTool);
 
+  const targetBar = hoverBar ?? bars[bars.length - 1] ?? null;
+  const lastBarTs = bars.length > 0 ? bars[bars.length - 1].ts : null;
+  const isHoveringHistory = Boolean(targetBar && lastBarTs !== null && targetBar.ts !== lastBarTs);
+  const hasExtendedVisible = useMemo(() => indicators.some((i) => i.visible && !CORE_INDICATOR_KINDS.has(i.kind)), [indicators]);
+
   const legendSeriesCache = useMemo(() => {
     const out = new Map<string, Array<{ color: string; map: Map<number, number> }>>();
-    if (!isPaneActive || legendCollapsed || !bars.length) return out;
+    if (!isPaneActive || legendCollapsed || !bars.length || (!isHoveringHistory && !hasExtendedVisible)) return out;
     const toMap = (pts: PointValue[]) => new Map(pts.map((pt) => [pt.time, pt.value]));
     for (const ind of indicators) {
       if (!ind.visible) continue;
+      if (!isHoveringHistory && CORE_INDICATOR_KINDS.has(ind.kind)) continue;
       if (ind.kind === "MA") out.set(ind.id, Object.values(ind.params).map((p, i) => ({ color: MA_COLORS[i % MA_COLORS.length], map: toMap(calcSMA(bars, p)) })));
       else if (ind.kind === "EMA") out.set(ind.id, Object.values(ind.params).map((p, i) => ({ color: EMA_COLORS[i % EMA_COLORS.length], map: toMap(calcEMA(bars, p)) })));
       else if (ind.kind === "BOLL") { const b = calcBollinger(bars, ind.params.period ?? 20, ind.params.mult ?? 2); out.set(ind.id, [{ color: "#06b6d4", map: toMap(b.upper) }, { color: "#f59e0b", map: toMap(b.middle) }, { color: "#06b6d4", map: toMap(b.lower) }]); }
@@ -666,9 +734,8 @@ export function ChartContainer({ paneId }: { paneId: string }) {
       else if (ind.kind !== "VOL") out.set(ind.id, computeIndicatorOutputs(ind, bars, upColor, downColor).slice(0, 4).map((o) => ({ color: o.color, map: toMap(o.data) })));
     }
     return out;
-  }, [isPaneActive, legendCollapsed, bars, indicators, upColor, downColor]);
+  }, [isPaneActive, legendCollapsed, isHoveringHistory, hasExtendedVisible, bars, indicators, upColor, downColor]);
 
-  const targetBar = hoverBar ?? bars[bars.length - 1] ?? null;
   const totalLegendCount = compareSymbols.length + indicators.length + mountedScripts.length;
 
   return (
@@ -719,7 +786,9 @@ export function ChartContainer({ paneId }: { paneId: string }) {
           )}
           {!legendCollapsed && indicators.map((ind) => {
             const paramStr = Object.values(ind.params).join(" ");
-            const cachedCols = legendSeriesCache.get(ind.id) ?? [];
+            const useTailSnap = !isHoveringHistory && CORE_INDICATOR_KINDS.has(ind.kind) && ind.kind !== "VOL";
+            const tailCols = ind.visible && targetBar && useTailSnap ? readTailLegendCols(ind, tailSnapRef.current) : null;
+            const cachedCols = !useTailSnap ? (legendSeriesCache.get(ind.id) ?? []) : [];
             return (
               <div key={ind.id} className="pointer-events-auto flex items-center gap-1.5 px-2 py-0.5 rounded bg-[var(--tv-bg)]/82 border border-[var(--tv-border)]/75 backdrop-blur-[2px] text-[11px] shadow-sm max-w-full">
                 <span className={`truncate max-w-[140px] sm:max-w-[200px] ${ind.visible ? "text-[var(--tv-text)]" : "text-[var(--tv-text-muted)] line-through"}`}>{ind.name}</span>
@@ -727,11 +796,17 @@ export function ChartContainer({ paneId }: { paneId: string }) {
                 {ind.visible && targetBar && ind.kind === "VOL" && (
                   <span className="hidden sm:inline font-mono text-[10px]" style={{ color: targetBar.close >= targetBar.open ? upColor : downColor }}>{formatBarVolume(targetBar)}</span>
                 )}
-                {ind.visible && targetBar && cachedCols.map((col, idx) => {
-                  const v = col.map.get(targetBar.ts);
-                  if (v === undefined || !Number.isFinite(v)) return null;
-                  return <span key={idx} className="hidden sm:inline font-mono text-[10px]" style={{ color: col.color }}>{formatPrice(v)}</span>;
-                })}
+                {tailCols
+                  ? tailCols.map((col, idx) =>
+                      Number.isFinite(col.value) ? (
+                        <span key={idx} className="hidden sm:inline font-mono text-[10px]" style={{ color: col.color }}>{formatPrice(col.value)}</span>
+                      ) : null
+                    )
+                  : ind.visible && targetBar && cachedCols.map((col, idx) => {
+                      const v = col.map.get(targetBar.ts);
+                      if (v === undefined || !Number.isFinite(v)) return null;
+                      return <span key={idx} className="hidden sm:inline font-mono text-[10px]" style={{ color: col.color }}>{formatPrice(v)}</span>;
+                    })}
                 <button type="button" onClick={() => setIndicatorModalOpen(true)} title="参数与指标管理" aria-label={`设置 ${ind.name}`} className="p-0.5 rounded hover:bg-[var(--tv-panel-hover)] text-[var(--tv-text-muted)] hover:text-[var(--tv-text)] cursor-pointer"><Settings className="w-3 h-3" /></button>
                 <button type="button" onClick={() => toggleIndicator(ind.id)} title={ind.visible ? "隐藏指标" : "显示指标"} aria-label={`${ind.visible ? "隐藏" : "显示"} ${ind.name}`} className="p-0.5 rounded hover:bg-[var(--tv-panel-hover)] text-[var(--tv-text-muted)] hover:text-[var(--tv-text)] cursor-pointer">{ind.visible ? <Eye className="w-3 h-3 text-[#26a69a]" /> : <EyeOff className="w-3 h-3" />}</button>
                 <button type="button" onClick={() => removeIndicator(ind.id)} title="移除指标" aria-label={`移除 ${ind.name}`} className="p-0.5 rounded hover:bg-[var(--tv-panel-hover)] text-[var(--tv-text-muted)] hover:text-[#ef5350] cursor-pointer"><X className="w-3 h-3" /></button>

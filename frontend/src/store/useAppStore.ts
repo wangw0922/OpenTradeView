@@ -1,6 +1,8 @@
 import { create } from "zustand";
 import { api } from "../services/api";
-import { extractPineInputs, runPineScript } from "../utils/pineRunner";
+import { extractPineInputs, runPineScript, terminatePineWorker } from "../utils/pineRunner";
+import { isTabHidden } from "../utils/tabVisibility";
+import type { ParsedAppRoute } from "../utils/urlRouter";
 import { closeReplayPosition, createInitialReplayAccount, evaluateBarStopTake, openReplayPosition, type ReplayAccountState } from "../utils/replayEngine";
 import type {
   AlertChannels, AlertCondition, AlertConditionKind, AlertLogItem, AlertRule, AlertToastPayload, BacktestRunRecord, Bar, ChartAppearanceSettings,
@@ -29,8 +31,10 @@ export type DrawingCommand =
 
 const paperEvalLastRun = new Map<string, number>(), securityBarsCache = new Map<string, { ts: number; promise: Promise<Bar[]> }>(), groupQuoteLastPrefetch = new Map<string, number>();
 const paneAbortMap = new Map<string, AbortController>(), paneReqSeq = new Map<string, number>(), scriptRunSeq = new Map<string, number>();
-const LIVE_PINE_THROTTLE_MS = 2000, LIVE_PINE_NEW_BAR_DELAY_MS = 300;
+const LIVE_PINE_THROTTLE_MS = 4000, LIVE_PINE_NEW_BAR_DELAY_MS = 300;
+const MAX_PANE_BARS = 3000, HIBERNATE_KEEP_BARS = 120;
 let pineRevisionSeq = 0, livePineTimer: ReturnType<typeof setTimeout> | null = null, livePineLastRunAt = 0, livePineRunning = false, livePinePending = false;
+let hibernatedPanes = false, hibernatedPine = false;
 
 function clearLivePineSchedule() {
   if (livePineTimer) { clearTimeout(livePineTimer); livePineTimer = null; }
@@ -131,15 +135,16 @@ interface AppState {
   updateHeatmapPreset: (id: string, payload: { name?: string; symbols?: string[] }) => Promise<HeatmapPreset>; deleteHeatmapPreset: (id: string) => Promise<void>;
   loadPaneData: (paneId: string, refresh?: boolean) => Promise<void>; loadOlderPaneBars: (paneId: string) => Promise<number>;
   loadAllPanesData: (refresh?: boolean) => Promise<void>; prefetchGroupQuotes: (symbols: string[]) => Promise<void>;
-  upsertLiveBar: (symbol: string, interval: string, bar: Bar) => void; upsertQuote: (quote: Quote) => void;
+  upsertLiveBar: (symbol: string, interval: string, bar: Bar) => void; upsertQuote: (quote: Quote) => void; upsertQuotesBatch: (batch: Quote[]) => void;
+  hibernateBackgroundTab: () => void; resumeForegroundTab: () => void;
   setStreamStatus: (patch: Partial<{ connected: boolean; mode: "live" | "polling" | "reconnecting"; provider: string; lastTickAt: number }>) => void;
   toggleIndicator: (id: string) => void; addIndicator: (kind: IndicatorConfig["kind"]) => void;
   updateIndicatorParams: (id: string, params: Record<string, number>) => void; removeIndicator: (id: string) => void;
   addDrawing: (paneId: string, toolType: PersistableDrawingTool, points: DrawingPoint[], style?: DrawingStyle) => Promise<void>;
   updateDrawing: (id: string, payload: { points?: DrawingPoint[]; style?: DrawingStyle; locked?: boolean; visible?: boolean }) => Promise<void>;
   deleteDrawing: (id: string) => Promise<void>; clearPaneDrawings: (paneId?: string) => Promise<void>;
-  loadLayoutsList: () => Promise<void>; bootstrapDefaultLayout: () => Promise<void>;
-  saveCurrentLayout: (id?: string, name?: string) => Promise<void>; applyLayoutById: (id: string) => Promise<void>; deleteLayoutById: (id: string) => Promise<void>;
+  loadLayoutsList: () => Promise<void>; bootstrapDefaultLayout: (initialRoute?: ParsedAppRoute) => Promise<void>;
+  saveCurrentLayout: (id?: string, name?: string) => Promise<void>; applyLayoutById: (id: string, opts?: { loadData?: boolean }) => Promise<void>; deleteLayoutById: (id: string) => Promise<void>;
 }
 
 const getActivePane = (s: Pick<AppState, "panes" | "activePaneId">) => s.panes.find((p) => p.id === s.activePaneId) ?? s.panes[0];
@@ -190,6 +195,7 @@ export const useAppStore = create<AppState>((set, get) => {
 
   const scheduleLivePineRerun = (isNewBar: boolean) => {
     const st = get(), pane = getActivePane(st);
+    if (isTabHidden() || st.heatmapFullscreen || st.quantFullscreen) return;
     if (!pane || pane.bars.length === 0 || (st.replay.active && st.replay.paneId === pane.id)) return;
     if (!st.mountedScripts.some((m) => m.visible && m.id !== "backtest-overlay")) return;
     if (livePineRunning) { livePinePending = true; return; }
@@ -610,7 +616,15 @@ export const useAppStore = create<AppState>((set, get) => {
           if (p.symbol !== symbol || p.interval !== interval || p.sessionMode !== sessionMode) return { ...p, loadingOlderBars: false };
           const firstTs = p.bars[0]?.ts ?? beforeTs, older = res.bars.filter((b) => b.ts < firstTs);
           addedCount = older.length;
-          return { ...p, bars: older.length > 0 ? [...older, ...p.bars] : p.bars, hasMoreHistory: Boolean(res.has_more), loadingOlderBars: false };
+          if (older.length === 0) return { ...p, hasMoreHistory: Boolean(res.has_more), loadingOlderBars: false };
+          const merged = [...older, ...p.bars];
+          const trimmed = merged.length > MAX_PANE_BARS;
+          return {
+            ...p,
+            bars: trimmed ? merged.slice(-MAX_PANE_BARS) : merged,
+            hasMoreHistory: trimmed ? false : Boolean(res.has_more),
+            loadingOlderBars: false,
+          };
         });
         return addedCount;
       } catch { patchPane(paneId, (p) => ({ ...p, loadingOlderBars: false })); return 0; }
@@ -632,32 +646,121 @@ export const useAppStore = create<AppState>((set, get) => {
           const prev = p.bars; if (prev.length === 0) return { ...p, bars: [bar] };
           const last = prev[prev.length - 1];
           if (last.ts === bar.ts) { const next = prev.slice(); next[next.length - 1] = bar; return { ...p, bars: next }; }
-          return bar.ts > last.ts ? { ...p, bars: [...prev, bar] } : p;
+          if (bar.ts > last.ts) {
+            const next = prev.length >= MAX_PANE_BARS ? [...prev.slice(prev.length - MAX_PANE_BARS + 1), bar] : [...prev, bar];
+            return { ...p, bars: next };
+          }
+          return p;
         }),
       }));
       if (shouldRerun) scheduleLivePineRerun(isNewBar);
     },
     setStreamStatus: (patch) => set((s) => ({ streamStatus: { ...s.streamStatus, ...patch } })),
-    upsertQuote: (quote) => {
+    upsertQuotesBatch: (batch) => {
+      if (batch.length === 0) return;
       const now = Date.now();
-      let accepted = false;
+      const acceptedQuotes: Quote[] = [];
       set((s) => {
-        const existing = s.quotes[quote.symbol];
-        if (existing?.updated_at && quote.updated_at && quote.updated_at < existing.updated_at) {
-          return s;
+        let nextQuotes: Record<string, Quote> | null = null;
+        let nextDirections: Record<string, { dir: "up" | "down"; ts: number }> | null = null;
+
+        for (const quote of batch) {
+          const curMap = nextQuotes ?? s.quotes;
+          const existing = curMap[quote.symbol];
+          if (existing?.updated_at && quote.updated_at && quote.updated_at < existing.updated_at) continue;
+          if (
+            existing &&
+            existing.price === quote.price &&
+            existing.change === quote.change &&
+            existing.change_percent === quote.change_percent &&
+            existing.session === quote.session &&
+            existing.session_label === quote.session_label &&
+            existing.prev_close === quote.prev_close
+          ) {
+            continue;
+          }
+          if (!nextQuotes) nextQuotes = { ...s.quotes };
+          nextQuotes[quote.symbol] = quote;
+          acceptedQuotes.push(quote);
+
+          const prevPrice = existing?.price, nextPrice = quote.price;
+          if (prevPrice != null && nextPrice != null && prevPrice !== nextPrice) {
+            if (!nextDirections) nextDirections = { ...s.quoteDirections };
+            nextDirections[quote.symbol] = { dir: nextPrice > prevPrice ? "up" : "down", ts: now };
+          }
         }
-        accepted = true;
-        const prevPrice = existing?.price, nextPrice = quote.price;
-        const nextDirections = prevPrice != null && nextPrice != null && prevPrice !== nextPrice ? { ...s.quoteDirections, [quote.symbol]: { dir: nextPrice > prevPrice ? ("up" as const) : ("down" as const), ts: now } } : s.quoteDirections;
-        return { quotes: { ...s.quotes, [quote.symbol]: quote }, quoteDirections: nextDirections, streamStatus: { ...s.streamStatus, lastTickAt: now } };
+
+        if (!nextQuotes) return s;
+        return {
+          quotes: nextQuotes,
+          ...(nextDirections ? { quoteDirections: nextDirections } : {}),
+          streamStatus: { ...s.streamStatus, lastTickAt: now },
+        };
       });
-      if (!accepted) return;
-      const snap = get().paperSnapshot, price = quote.price;
-      if (!snap || price === null || price <= 0) return;
-      const hasActive = snap.positions.some((p) => p.symbol === quote.symbol) || snap.orders.some((o) => o.symbol === quote.symbol && o.status === "pending");
-      if (!hasActive || now - (paperEvalLastRun.get(quote.symbol) ?? 0) < 3000) return;
-      paperEvalLastRun.set(quote.symbol, now);
-      api.evaluatePaperPrice(quote.symbol, price).then((nextSnap) => { set({ paperSnapshot: nextSnap }); if (nextSnap.triggered_events.length > 0) get().showToast(nextSnap.triggered_events[0]); }).catch(() => undefined);
+
+      if (acceptedQuotes.length === 0) return;
+      const snap = get().paperSnapshot;
+      if (!snap) return;
+      for (const quote of acceptedQuotes) {
+        const price = quote.price;
+        if (price === null || price <= 0) continue;
+        const hasActive = snap.positions.some((p) => p.symbol === quote.symbol) || snap.orders.some((o) => o.symbol === quote.symbol && o.status === "pending");
+        if (!hasActive || now - (paperEvalLastRun.get(quote.symbol) ?? 0) < 3000) continue;
+        paperEvalLastRun.set(quote.symbol, now);
+        api.evaluatePaperPrice(quote.symbol, price).then((nextSnap) => { set({ paperSnapshot: nextSnap }); if (nextSnap.triggered_events.length > 0) get().showToast(nextSnap.triggered_events[0]); }).catch(() => undefined);
+      }
+    },
+    upsertQuote: (quote) => get().upsertQuotesBatch([quote]),
+    hibernateBackgroundTab: () => {
+      clearLivePineSchedule();
+      securityBarsCache.clear();
+      groupQuoteLastPrefetch.clear();
+      terminatePineWorker("background_hibernate");
+
+      const st = get();
+      const activeSymbols = new Set(st.panes.map((p) => p.symbol));
+      let nextEvents: Record<string, MarketEvent[]> | undefined;
+      for (const sym of Object.keys(st.eventsBySymbol)) {
+        if (!activeSymbols.has(sym)) {
+          if (!nextEvents) {
+            nextEvents = {};
+            for (const keep of activeSymbols) {
+              if (st.eventsBySymbol[keep]) nextEvents[keep] = st.eventsBySymbol[keep];
+            }
+          }
+        }
+      }
+
+      let trimmedAnyPane = false;
+      const nextPanes = st.panes.map((p) => {
+        if (p.bars.length <= HIBERNATE_KEEP_BARS) return p;
+        trimmedAnyPane = true;
+        return { ...p, bars: p.bars.slice(-HIBERNATE_KEEP_BARS) };
+      });
+      if (trimmedAnyPane) hibernatedPanes = true;
+
+      let trimmedAnyPine = false;
+      const nextScripts = st.mountedScripts.map((sc) => {
+        const hasHeavy = sc.plots.length > 0 || sc.fills.length > 0 || sc.bgcolors.length > 0 || sc.barcolors.length > 0 || sc.shapes.length > 0 || sc.lines.length > 0 || sc.labels.length > 0 || sc.boxes.length > 0 || sc.tables.length > 0 || sc.markers.length > 0;
+        if (!hasHeavy) return sc;
+        trimmedAnyPine = true;
+        return { ...sc, plots: [], fills: [], bgcolors: [], barcolors: [], shapes: [], lines: [], labels: [], boxes: [], tables: [], markers: [] };
+      });
+      if (trimmedAnyPine) hibernatedPine = true;
+
+      if (trimmedAnyPane || trimmedAnyPine || nextEvents) {
+        set({
+          ...(trimmedAnyPane ? { panes: nextPanes } : {}),
+          ...(trimmedAnyPine ? { mountedScripts: nextScripts } : {}),
+          ...(nextEvents ? { eventsBySymbol: nextEvents } : {}),
+        });
+      }
+    },
+    resumeForegroundTab: () => {
+      if (!hibernatedPanes && !hibernatedPine) return;
+      hibernatedPanes = false;
+      hibernatedPine = false;
+      void get().loadAllPanesData(false);
     },
 
     toggleIndicator: (id) => patchActivePane((p) => ({ ...p, indicators: p.indicators.map((ind) => (ind.id === id ? { ...ind, visible: !ind.visible } : ind)) })),
@@ -713,21 +816,56 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     loadLayoutsList: async () => { try { set({ savedLayouts: await api.listLayouts() }); } catch { /* ignore */ } },
-    bootstrapDefaultLayout: async () => {
+    bootstrapDefaultLayout: async (initialRoute) => {
       await get().loadLayoutsList();
-      try { if (get().savedLayouts.some((l) => l.id === "default")) { await get().applyLayoutById("default"); return; } } catch { /* ignore */ }
-      await get().loadAllPanesData(false);
+      const hasExplicit = Boolean(initialRoute?.hasExplicitRoute);
+      try {
+        if (get().savedLayouts.some((l) => l.id === "default")) {
+          await get().applyLayoutById("default", { loadData: !hasExplicit });
+        }
+      } catch { /* ignore */ }
+
+      if (hasExplicit && initialRoute) {
+        if (initialRoute.splitMode && initialRoute.splitMode !== get().splitMode) {
+          const targetCount = SPLIT_COUNT_MAP[initialRoute.splitMode], current = get().panes, nextPanes = current.length >= targetCount ? current.slice(0, targetCount) : [...current];
+          const baseInterval = current[0]?.interval ?? "5m";
+          while (nextPanes.length < targetCount) { const idx = nextPanes.length; nextPanes.push(makePane(`pane-${idx + 1}`, DEFAULT_SYMBOLS_POOL[idx % DEFAULT_SYMBOLS_POOL.length], baseInterval)); }
+          set({ splitMode: initialRoute.splitMode, panes: nextPanes, activePaneId: nextPanes.some((p) => p.id === get().activePaneId) ? get().activePaneId : nextPanes[0].id });
+        }
+        const activeId = get().activePaneId;
+        set((s) => ({
+          ...(initialRoute.view === "heatmap" ? { heatmapFullscreen: true, quantFullscreen: false } : {}),
+          ...(initialRoute.view === "quant" ? { quantFullscreen: true, heatmapFullscreen: false } : {}),
+          ...(initialRoute.view === "chart" ? { heatmapFullscreen: false, quantFullscreen: false } : {}),
+          ...(typeof initialRoute.overview === "boolean" ? { marketOverviewOpen: initialRoute.overview } : {}),
+          panes: s.panes.map((p) => {
+            if (p.id !== activeId && !(s.syncOptions.symbol && initialRoute.symbol) && !(s.syncOptions.interval && initialRoute.interval)) return p;
+            return {
+              ...p,
+              ...(initialRoute.symbol && (p.id === activeId || s.syncOptions.symbol) ? { symbol: initialRoute.symbol } : {}),
+              ...(initialRoute.interval && (p.id === activeId || s.syncOptions.interval) ? { interval: initialRoute.interval } : {}),
+              ...(initialRoute.sessionMode && p.id === activeId ? { sessionMode: initialRoute.sessionMode } : {}),
+            };
+          }),
+        }));
+        await get().loadAllPanesData(false);
+        return;
+      }
+
+      if (!get().savedLayouts.some((l) => l.id === "default") || get().panes.every((p) => p.bars.length === 0)) {
+        await get().loadAllPanesData(false);
+      }
     },
     saveCurrentLayout: async (id, name) => {
       const s = get();
       const saved = await api.saveLayout(id || s.layoutId || "default", name || s.layoutName || "默认工作区", { splitMode: s.splitMode, syncOptions: s.syncOptions, activePaneId: s.activePaneId, panes: s.panes.map((p) => ({ id: p.id, symbol: p.symbol, interval: p.interval, sessionMode: p.sessionMode, chartStyle: p.chartStyle, indicators: p.indicators })) });
       await get().loadLayoutsList(); set({ layoutId: saved.id, layoutName: saved.name }); get().showToast(`已保存布局「${saved.name}」`);
     },
-    applyLayoutById: async (id) => {
+    applyLayoutById: async (id, opts) => {
       const layout = await api.getLayout(id), cfg = layout.config;
       const restored = cfg.panes.map((pc) => { const p = makePane(pc.id, pc.symbol, pc.interval, pc.indicators?.length ? pc.indicators : undefined); p.sessionMode = pc.sessionMode ?? "eth"; p.chartStyle = pc.chartStyle ?? "candles"; return p; });
       set({ layoutId: layout.id, layoutName: layout.name, splitMode: cfg.splitMode, syncOptions: cfg.syncOptions, panes: restored, activePaneId: restored.some((p) => p.id === cfg.activePaneId) ? cfg.activePaneId : restored[0]?.id || "pane-1", selectedDrawingId: null });
-      await get().loadAllPanesData(false);
+      if (opts?.loadData !== false) await get().loadAllPanesData(false);
     },
     deleteLayoutById: async (id) => { await api.deleteLayout(id); await get().loadLayoutsList(); if (get().layoutId === id) await get().applyLayoutById("default"); },
   };
