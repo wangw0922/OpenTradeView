@@ -16,6 +16,7 @@ import {
 import { formatPrice } from "../utils/time";
 import { computeNestedSectorTreemap, getItemPerfPercent, type NestedSectorTreemapLayout, type TreemapRect } from "../utils/treemapLayout";
 import { isTabHidden } from "../utils/tabVisibility";
+import { classifyUsMarketSession, getUsMarketSessionLabel, resolveEffectiveSessionMode, type MarketSessionPreference, type UsMarketSession } from "../utils/marketSession";
 import { HeatmapHoverCard } from "./HeatmapHoverCard";
 import { MarketOverviewPanel } from "./MarketOverviewPanel";
 import { ModalShell } from "./ui/Primitives";
@@ -200,19 +201,21 @@ const HeatmapGrid = memo(function HeatmapGrid({
 
 export function MarketHeatmapView({ mode = "drawer", onSelectSymbol }: { mode?: "drawer" | "fullscreen" | "mobile"; onSelectSymbol?: () => void }) {
   const {
-    colorScheme, watchlist, heatmapPresets, activeWatchlistGroupId, marketOverviewOpen,
-    setSymbol, setMarketOverviewOpen, setHeatmapFullscreen, createHeatmapPreset, updateHeatmapPreset, deleteHeatmapPreset,
+    colorScheme, watchlist, heatmapPresets, activeWatchlistGroupId, marketOverviewOpen, marketSessionPreference,
+    setSymbol, setMarketOverviewOpen, setMarketSessionPreference, setHeatmapFullscreen, createHeatmapPreset, updateHeatmapPreset, deleteHeatmapPreset,
   } = useAppStore(
     useShallow((s) => ({
       colorScheme: s.colorScheme, watchlist: s.watchlist, heatmapPresets: s.heatmapPresets,
-      activeWatchlistGroupId: s.activeWatchlistGroupId, marketOverviewOpen: s.marketOverviewOpen, setSymbol: s.setSymbol,
-      setMarketOverviewOpen: s.setMarketOverviewOpen, setHeatmapFullscreen: s.setHeatmapFullscreen, createHeatmapPreset: s.createHeatmapPreset,
+      activeWatchlistGroupId: s.activeWatchlistGroupId, marketOverviewOpen: s.marketOverviewOpen, marketSessionPreference: s.marketSessionPreference,
+      setSymbol: s.setSymbol, setMarketOverviewOpen: s.setMarketOverviewOpen, setMarketSessionPreference: s.setMarketSessionPreference,
+      setHeatmapFullscreen: s.setHeatmapFullscreen, createHeatmapPreset: s.createHeatmapPreset,
       updateHeatmapPreset: s.updateHeatmapPreset, deleteHeatmapPreset: s.deleteHeatmapPreset,
     }))
   );
 
   const [presetId, setPresetId] = useState("sp500");
-  const [sessionMode, setSessionMode] = useState<"eth" | "rth">("eth");
+  const [liveUsSession, setLiveUsSession] = useState<UsMarketSession>(() => classifyUsMarketSession());
+  const sessionMode = resolveEffectiveSessionMode(marketSessionPreference, liveUsSession);
   const [perfPeriod, setPerfPeriod] = useState<HeatmapPerfPeriod>("1d");
   const [weightMode, setWeightMode] = useState<HeatmapWeightMode>("market_cap");
   const [focusedSector, setFocusedSector] = useState<string | null>(null);
@@ -246,6 +249,16 @@ export function MarketHeatmapView({ mode = "drawer", onSelectSymbol }: { mode?: 
       if (!silent) setLoading(false);
     }
   }, [presetId, activeWatchlistGroupId, sessionMode]);
+
+  useEffect(() => {
+    const syncSession = () => setLiveUsSession(classifyUsMarketSession());
+    const timer = window.setInterval(syncSession, 15_000);
+    document.addEventListener("visibilitychange", syncSession);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", syncSession);
+    };
+  }, []);
 
   useEffect(() => {
     setFocusedSector(null);
@@ -561,23 +574,23 @@ export function MarketHeatmapView({ mode = "drawer", onSelectSymbol }: { mode?: 
             </div>
           )}
           {mode === "fullscreen" && (
-            <div className="flex items-center gap-1 rounded border border-[var(--tv-border)] bg-[var(--tv-bg)] overflow-hidden text-[10px]" title="ETH 包含盘前/盘后/夜盘实时更新；RTH 仅展示常规交易日收盘">
-              {(["eth", "rth"] as const).map((m) => (
+            <div className="flex items-center gap-1 rounded border border-[var(--tv-border)] bg-[var(--tv-bg)] overflow-hidden text-[10px]" title="自动：按美东时段自动切盘中 RTH / 盘外 ETH；也可手动锁定">
+              {(["auto", "eth", "rth"] as const satisfies readonly MarketSessionPreference[]).map((m) => (
                 <button
                   key={m}
                   type="button"
                   data-testid={`heatmap-session-${m}`}
-                  onClick={() => setSessionMode(m)}
-                  className={`px-1.5 py-1 cursor-pointer ${sessionMode === m ? "bg-[var(--tv-accent)] text-white font-semibold" : "text-[var(--tv-text-muted)] hover:text-white"}`}
+                  onClick={() => setMarketSessionPreference(m)}
+                  className={`px-1.5 py-1 cursor-pointer ${marketSessionPreference === m ? "bg-[var(--tv-accent)] text-white font-semibold" : "text-[var(--tv-text-muted)] hover:text-white"}`}
                 >
-                  {m === "eth" ? "ETH 夜盘/盘外" : "RTH 盘中"}
+                  {m === "auto" ? "自动" : m === "eth" ? "ETH 夜盘/盘外" : "RTH 盘中"}
                 </button>
               ))}
-              {heatmap?.session_label && (
-                <span className="px-1.5 py-0.5 text-[9.5px] font-mono text-[#a855f7] border-l border-[var(--tv-border)]">
-                  {heatmap.session_label}
-                </span>
-              )}
+              <span className="px-1.5 py-0.5 text-[9.5px] font-mono text-[#a855f7] border-l border-[var(--tv-border)]">
+                {marketSessionPreference === "auto"
+                  ? `自动·${heatmap?.session_label || getUsMarketSessionLabel(liveUsSession)}`
+                  : heatmap?.session_label || getUsMarketSessionLabel(liveUsSession)}
+              </span>
             </div>
           )}
           {mode === "fullscreen" && (

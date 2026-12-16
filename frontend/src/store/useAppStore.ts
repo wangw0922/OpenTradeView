@@ -3,6 +3,7 @@ import { api } from "../services/api";
 import { fetchGexLevelsCached, injectOpenViewGexData, needsOpenViewGexData } from "../utils/pineGexBridge";
 import { extractPineInputs, runPineScript, terminatePineWorker } from "../utils/pineRunner";
 import { isTabHidden } from "../utils/tabVisibility";
+import type { MarketSessionPreference } from "../utils/marketSession";
 import type { ParsedAppRoute } from "../utils/urlRouter";
 import { closeReplayPosition, createInitialReplayAccount, evaluateBarStopTake, openReplayPosition, type ReplayAccountState } from "../utils/replayEngine";
 import type {
@@ -67,7 +68,7 @@ interface AppState {
   showSessionHighlight: boolean; timezone: TimezoneMode; theme: ThemeMode; colorScheme: ColorScheme; activeTool: DrawingTool; magnetMode: MagnetMode;
   stayInDrawingMode: boolean; allDrawingsLocked: boolean; allDrawingsVisible: boolean; visibilityLayers: VisibilityLayers; favoriteTools: DrawingTool[];
   showFavoritesBar: boolean; drawingUndoStack: DrawingCommand[]; drawingRedoStack: DrawingCommand[]; selectedDrawingId: string | null;
-  rightPanelTab: RightPanelTab; rightDrawerOpen: boolean; rightDrawerWidth: number; marketOverviewOpen: boolean; heatmapFullscreen: boolean; quantFullscreen: boolean; quantRunningCount: number; quantUpdateSeq: number; activeHoverTs: number | null;
+  rightPanelTab: RightPanelTab; rightDrawerOpen: boolean; rightDrawerWidth: number; marketOverviewOpen: boolean; marketSessionPreference: MarketSessionPreference; heatmapFullscreen: boolean; quantFullscreen: boolean; quantRunningCount: number; quantUpdateSeq: number; activeHoverTs: number | null;
   showEventMarkers: boolean; eventsBySymbol: Record<string, MarketEvent[]>; fundamentals: FundamentalsResponse | null; fundamentalsPeriod: "annual" | "quarterly";
   fundamentalsLoading: boolean; fundamentalsError: string | null;
   replay: { active: boolean; selectingCutPoint: boolean; paneId: string | null; cutoffIndex: number | null; playing: boolean; speed: 1 | 2 | 5 | 10; account: ReplayAccountState };
@@ -86,7 +87,7 @@ interface AppState {
 
   setActivePane: (paneId: string) => void; setSplitMode: (mode: SplitMode) => void; setSyncOption: (key: keyof SyncOptions, value: boolean) => void;
   setRightPanelTab: (tab: RightPanelTab) => void; toggleRightPanelTab: (tab: RightPanelTab) => void; setRightDrawerOpen: (open: boolean) => void;
-  setRightDrawerWidth: (width: number) => void; setMarketOverviewOpen: (open: boolean) => void; setHeatmapFullscreen: (open: boolean) => void; setQuantFullscreen: (open: boolean) => void; setQuantRunningCount: (count: number) => void; bumpQuantUpdateSeq: () => void; jumpToChartWithMarkers: (symbol: string, interval?: Interval, overlay?: ScriptOverlayState | null) => void; setActiveHoverTs: (ts: number | null) => void;
+  setRightDrawerWidth: (width: number) => void; setMarketOverviewOpen: (open: boolean) => void; setMarketSessionPreference: (pref: MarketSessionPreference) => void; setHeatmapFullscreen: (open: boolean) => void; setQuantFullscreen: (open: boolean) => void; setQuantRunningCount: (count: number) => void; bumpQuantUpdateSeq: () => void; jumpToChartWithMarkers: (symbol: string, interval?: Interval, overlay?: ScriptOverlayState | null) => void; setActiveHoverTs: (ts: number | null) => void;
   toggleEventMarkers: () => void; loadEvents: (symbol: string) => Promise<void>; loadFundamentals: (symbol?: string, periodType?: "annual" | "quarterly") => Promise<void>;
   setFundamentalsPeriod: (period: "annual" | "quarterly") => void; startReplaySelection: () => void; enterReplayAtIndex: (paneId: string, index: number) => void;
   stepReplay: () => void; toggleReplayPlay: () => void; setReplaySpeed: (speed: 1 | 2 | 5 | 10) => void; setReplayCutoffIndex: (index: number) => void; exitReplay: () => void;
@@ -227,7 +228,7 @@ export const useAppStore = create<AppState>((set, get) => {
     showFavoritesBar: true, drawingUndoStack: [], drawingRedoStack: [], selectedDrawingId: null, rightPanelTab: "watchlist",
     rightDrawerOpen: lsGetRaw(KEYS.rightDrawerOpen, "true") === "true",
     rightDrawerWidth: (() => { const n = Number(lsGetRaw(KEYS.rightDrawerWidth, "304")); return Number.isFinite(n) && n >= 260 && n <= 520 ? n : 304; })(),
-    heatmapFullscreen: false, marketOverviewOpen: false, quantFullscreen: false, quantRunningCount: 0, quantUpdateSeq: 0, activeHoverTs: null, showEventMarkers: true, eventsBySymbol: {},
+    heatmapFullscreen: false, marketOverviewOpen: false, marketSessionPreference: "auto", quantFullscreen: false, quantRunningCount: 0, quantUpdateSeq: 0, activeHoverTs: null, showEventMarkers: true, eventsBySymbol: {},
     fundamentals: null, fundamentalsPeriod: "annual", fundamentalsLoading: false, fundamentalsError: null,
     replay: { active: false, selectingCutPoint: false, paneId: null, cutoffIndex: null, playing: false, speed: 1, account: createInitialReplayAccount(100000) },
     scripts: [], activeScriptId: null, mountedScripts: [], editingInputsScriptId: null, pineImportModalOpen: false,
@@ -267,6 +268,7 @@ export const useAppStore = create<AppState>((set, get) => {
     setRightDrawerOpen: (open) => { set({ rightDrawerOpen: open }); lsSet(KEYS.rightDrawerOpen, String(open)); },
     setRightDrawerWidth: (width) => { const c = Math.max(260, Math.min(520, Math.round(width))); set({ rightDrawerWidth: c }); lsSet(KEYS.rightDrawerWidth, String(c)); },
     setMarketOverviewOpen: (marketOverviewOpen) => set({ marketOverviewOpen }),
+    setMarketSessionPreference: (marketSessionPreference) => set({ marketSessionPreference }),
     setHeatmapFullscreen: (heatmapFullscreen) => set({ heatmapFullscreen, ...(heatmapFullscreen ? { quantFullscreen: false } : {}) }),
     setQuantFullscreen: (quantFullscreen) => set({ quantFullscreen, ...(quantFullscreen ? { heatmapFullscreen: false, mobileSheet: "none" } : {}) }),
     setQuantRunningCount: (quantRunningCount) => set({ quantRunningCount }),

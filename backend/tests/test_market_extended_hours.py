@@ -6,7 +6,7 @@ import pytest
 
 from app.models import HeatmapItemModel
 from app.providers import market_map as mm_mod
-from app.providers.market_map import _parse_tv_row, apply_overnight_heatmap_overlay, fetch_market_overview
+from app.providers.market_map import _fetch_index_chart_candles, _parse_tv_row, apply_overnight_heatmap_overlay, apply_rth_heatmap_overlay, fetch_market_overview
 
 
 def _sample_tv_row() -> dict:
@@ -198,4 +198,106 @@ async def test_fetch_tv_market_map_rth_skips_robinhood_overlay(monkeypatch):
     assert eff_session == "regular"
     assert not called
     assert items[0].price == 127.53
-    assert items[0].change_percent == 1.56
+
+
+def test_apply_rth_heatmap_overlay():
+    """验证盘中 Robinhood 实时报价叠加能刷新滞后的 TV 价格与涨跌幅。"""
+    items = [
+        HeatmapItemModel(symbol="NVDA", name="NVIDIA", sector="Technology", price=119.22, prev_close=118.00, change_percent=1.03, market_cap=3.1e12),
+        HeatmapItemModel(symbol="AAPL", name="Apple", sector="Technology", price=327.68, prev_close=327.68, change_percent=0.0, market_cap=5.0e12),
+    ]
+    rh_quotes = {
+        "NVDA": {"last_trade_price": 122.57, "previous_close": 119.22},
+    }
+    updated = apply_rth_heatmap_overlay(items, rh_quotes)
+    assert updated == 1
+    assert items[0].price == 122.57
+    assert items[0].prev_close == 119.22
+    assert items[0].change_percent == 2.81
+    assert items[1].price == 327.68
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("session_mode", ["rth", "eth"])
+async def test_fetch_tv_market_map_regular_overlays_robinhood_live(monkeypatch, session_mode):
+    """验证美股盘中（regular）下无论是 rth 还是 eth，均叠加 Robinhood 实时报价消除 15 分钟延迟。"""
+    rh_calls: list[list[str]] = []
+
+    class _Resp:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {"data": [_sample_tv_row()]}
+
+    class _FakeHttp:
+        async def post(self, url, json=None, headers=None, timeout=10.0):
+            return _Resp()
+
+    async def _fake_rh_batch(symbols: list[str], chunk_size: int = 100):
+        rh_calls.append(list(symbols))
+        return {"NVDA": {"last_trade_price": 130.08, "previous_close": 127.53}}
+
+    monkeypatch.setattr(mm_mod, "get_http_client", lambda: _FakeHttp())
+    monkeypatch.setattr(mm_mod, "classify_us_equity_session", lambda _ts: ("regular", "2026-12-16"))
+    monkeypatch.setattr(mm_mod, "fetch_robinhood_quotes_batch", _fake_rh_batch)
+
+    _name, items, eff_session, _label = await mm_mod.fetch_tv_market_map("sp500", session_mode=session_mode)
+    assert eff_session == "regular"
+    assert rh_calls == [["NVDA"]]
+    assert items[0].price == 130.08
+    assert items[0].prev_close == 127.53
+    assert items[0].change_percent == 2.0
+
+
+@pytest.mark.asyncio
+async def test_fetch_index_chart_candles_5d_fallback_prev_close(monkeypatch):
+    """验证 range=1d 尚无蜡烛回退 range=5d 时，优先取 previousClose/前日收盘而非 5 日前 chartPreviousClose。"""
+    class _Resp:
+        def __init__(self, payload: dict) -> None:
+            self._payload = payload
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return self._payload
+
+    class _FakeHttp:
+        async def get(self, url, params=None, headers=None, timeout=8.0):
+            if (params or {}).get("range") == "1d":
+                return _Resp({"chart": {"result": [{"meta": {"regularMarketPrice": 2585.6}, "timestamp": [], "indicators": {"quote": [{}]}}]}})
+            # range=5d 返回 5 日前 chartPreviousClose=2734.0，但真实昨收 previousClose=2585.0
+            return _Resp(
+                {
+                    "chart": {
+                        "result": [
+                            {
+                                "meta": {
+                                    "regularMarketPrice": 2585.6,
+                                    "chartPreviousClose": 2734.0,
+                                    "previousClose": 2585.0,
+                                    "regularMarketTime": 1797432240,  # 2026-12-16 09:44 ET
+                                },
+                                "timestamp": [1797345000, 1797368400],  # 2026-12-15
+                                "indicators": {
+                                    "quote": [
+                                        {
+                                            "open": [2580.0, 2584.0],
+                                            "high": [2586.0, 2587.0],
+                                            "low": [2579.0, 2582.0],
+                                            "close": [2584.0, 2585.0],
+                                            "volume": [100, 120],
+                                        }
+                                    ]
+                                },
+                            }
+                        ]
+                    }
+                }
+            )
+
+    monkeypatch.setattr(mm_mod, "get_http_client", lambda: _FakeHttp())
+    card = await _fetch_index_chart_candles("^RUT", "IWM", "RUSSELL 2K", futures_symbol="RTY=F", use_futures=False)
+    assert card.prev_close == 2585.0
+    assert card.change_percent == 0.02

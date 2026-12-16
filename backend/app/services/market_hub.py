@@ -562,7 +562,7 @@ class MarketHubService:
         eff_label = SESSION_LABELS.get(eff_session, "盘中") if session_mode == "eth" else "仅盘中(RTH)"
 
         if preset in FULL_MAP_PRESETS:
-            cache_key = f"{preset}:{session_mode}"
+            cache_key = f"{preset}:{session_mode}:{eff_session}"
             if (cached := self._full_map_cache.get(cache_key)) is not None:
                 return cached
             try:
@@ -671,7 +671,9 @@ class MarketHubService:
         return HeatmapSparklinesResponse(period=period, items=items)
 
     async def get_market_overview(self, refresh: bool = False, session_mode: Literal["eth", "rth"] = "eth") -> MarketOverviewResponse:
-        cache_key = f"us:{session_mode}"
+        now_session, _ = classify_us_equity_session(int(time.time()))
+        eff_session = now_session if session_mode == "eth" else "regular"
+        cache_key = f"us:{session_mode}:{eff_session}"
         if not refresh and (cached := self._overview_cache.get(cache_key)) is not None:
             return cached
         overview = await fetch_market_overview(session_mode=session_mode)

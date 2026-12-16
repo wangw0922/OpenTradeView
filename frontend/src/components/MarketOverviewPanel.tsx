@@ -5,6 +5,7 @@ import { api } from "../services/api";
 import { useAppStore } from "../store/useAppStore";
 import type { ColorScheme, MacroShieldResponse, MarketBreadthPair, MarketIndexCard, MarketOverviewResponse, MarketPositioningResponse } from "../types/market";
 import { isTabHidden } from "../utils/tabVisibility";
+import { classifyUsMarketSession, resolveEffectiveSessionMode, type MarketSessionPreference, type UsMarketSession } from "../utils/marketSession";
 
 const ET_TIME_FMT = new Intl.DateTimeFormat("en-US", {
   timeZone: "America/New_York",
@@ -279,12 +280,14 @@ function BreadthBarCard({ title, leftLabel, rightLabel, pair, colorScheme }: Bre
 }
 
 export function MarketOverviewPanel({ embeddedInHeatmap = false }: { embeddedInHeatmap?: boolean }) {
-  const { colorScheme, setSymbol, setMarketOverviewOpen, setHeatmapFullscreen } = useAppStore(
+  const { colorScheme, setSymbol, setMarketOverviewOpen, setHeatmapFullscreen, marketSessionPreference, setMarketSessionPreference } = useAppStore(
     useShallow((s) => ({
       colorScheme: s.colorScheme,
       setSymbol: s.setSymbol,
       setMarketOverviewOpen: s.setMarketOverviewOpen,
       setHeatmapFullscreen: s.setHeatmapFullscreen,
+      marketSessionPreference: s.marketSessionPreference,
+      setMarketSessionPreference: s.setMarketSessionPreference,
     }))
   );
 
@@ -292,8 +295,19 @@ export function MarketOverviewPanel({ embeddedInHeatmap = false }: { embeddedInH
   const [macroShield, setMacroShield] = useState<MacroShieldResponse | null>(null);
   const [positioning, setPositioning] = useState<MarketPositioningResponse | null>(null);
   const [shieldExpanded, setShieldExpanded] = useState(false);
-  const [sessionMode, setSessionMode] = useState<"eth" | "rth">("eth");
+  const [liveUsSession, setLiveUsSession] = useState<UsMarketSession>(() => classifyUsMarketSession());
+  const sessionMode = resolveEffectiveSessionMode(marketSessionPreference, liveUsSession);
   const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    const syncSession = () => setLiveUsSession(classifyUsMarketSession());
+    const timer = window.setInterval(syncSession, 15_000);
+    document.addEventListener("visibilitychange", syncSession);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", syncSession);
+    };
+  }, []);
 
   const loadOverview = useCallback(async (forceRefresh = false) => {
     setLoading(true);
@@ -380,16 +394,16 @@ export function MarketOverviewPanel({ embeddedInHeatmap = false }: { embeddedInH
           )}
         </div>
         <div className="flex items-center gap-1.5 shrink-0">
-          <div className="flex rounded border border-[var(--tv-border)] bg-[#181d29] overflow-hidden text-[10px]" title="切换盘外/夜盘期货 (ETH) 与仅常规盘中 (RTH)">
-            {(["eth", "rth"] as const).map((m) => (
+          <div className="flex rounded border border-[var(--tv-border)] bg-[#181d29] overflow-hidden text-[10px]" title="自动：按美东时段自动切换盘中 RTH 与盘外/夜盘期货 ETH；也可手动锁定">
+            {(["auto", "eth", "rth"] as const satisfies readonly MarketSessionPreference[]).map((m) => (
               <button
                 key={m}
                 type="button"
                 data-testid={`overview-session-${m}`}
-                onClick={() => setSessionMode(m)}
-                className={`px-1.5 py-0.5 cursor-pointer ${sessionMode === m ? "bg-[var(--tv-accent)] text-white font-semibold" : "text-[#9ca3af] hover:text-white"}`}
+                onClick={() => setMarketSessionPreference(m)}
+                className={`px-1.5 py-0.5 cursor-pointer ${marketSessionPreference === m ? "bg-[var(--tv-accent)] text-white font-semibold" : "text-[#9ca3af] hover:text-white"}`}
               >
-                {m.toUpperCase()}
+                {m === "auto" ? "自动" : m.toUpperCase()}
               </button>
             ))}
           </div>

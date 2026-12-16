@@ -317,6 +317,28 @@ def apply_overnight_heatmap_overlay(
     return updated
 
 
+def apply_rth_heatmap_overlay(
+    items: list[HeatmapItemModel],
+    rh_quotes: dict[str, dict[str, Any]],
+) -> int:
+    """盘中（RTH）并发叠加 Robinhood 实时成交价，消除 TradingView 匿名 Scanner 约 15 分钟延迟。"""
+    updated = 0
+    for item in items:
+        sym = item.symbol.upper()
+        rh = rh_quotes.get(sym) or {}
+        px = clean_float(rh.get("last_trade_price"))
+        prev = clean_float(rh.get("previous_close")) or item.prev_close
+        if px is not None and px > 0 and prev is not None and prev > 0:
+            chg_abs = px - prev
+            chg_pct = (chg_abs / prev) * 100.0
+            item.prev_close = round(prev, 4)
+            item.price = round(px, 4)
+            item.change_abs = round(chg_abs, 4)
+            item.change_percent = round(chg_pct, 2)
+            updated += 1
+    return updated
+
+
 async def fetch_tv_market_map(
     preset: str,
     *,
@@ -353,8 +375,18 @@ async def fetch_tv_market_map(
         if preset == "us_all" and len(items) >= 500:
             break
 
-    # 盘前/盘后/夜盘（ETH）：并发叠加 Robinhood 实时扩展盘最新成交价（消除 TradingView 15m 延迟）
-    if session_mode == "eth" and eff_session in ("overnight", "pre", "post") and items:
+    # 盘中（regular）或盘外（ETH + pre/post/overnight）：并发叠加 Robinhood 实时成交价，消除 TradingView 15m 延迟
+    if session == "regular" and items:
+        all_syms = [it.symbol for it in sorted(items, key=lambda x: x.market_cap, reverse=True)]
+        try:
+            rh_map = await asyncio.wait_for(
+                fetch_robinhood_quotes_batch(all_syms, chunk_size=100),
+                timeout=8.0,
+            )
+            apply_rth_heatmap_overlay(items, rh_map)
+        except Exception as exc:
+            logger.debug("大盘云图盘中实时叠加跳过: %s", exc)
+    elif session_mode == "eth" and eff_session in ("overnight", "pre", "post") and items:
         all_syms = [it.symbol for it in sorted(items, key=lambda x: x.market_cap, reverse=True)]
         try:
             rh_map = await asyncio.wait_for(
@@ -421,6 +453,7 @@ async def _fetch_index_chart_candles(
     payload_res: dict[str, Any] = {}
     fetch_sym = futures_symbol if (use_futures and futures_symbol) else symbol
     ranges = ("1d", "2d") if (use_futures and futures_symbol) else ("1d", "5d")
+    used_range = ranges[0]
     for rng in ranges:
         try:
             resp = await client.get(
@@ -435,13 +468,16 @@ async def _fetch_index_chart_candles(
                 cand = results[0]
                 if (cand.get("timestamp") or []) or rng == ranges[-1]:
                     payload_res = cand
+                    used_range = rng
                     break
         except Exception as exc:
             logger.debug("拉取大盘指数 %s (%s) 失败: %s", fetch_sym, rng, exc)
 
     meta = payload_res.get("meta") or {}
     price = clean_float(meta.get("regularMarketPrice"))
-    prev_close = clean_float(meta.get("chartPreviousClose")) or clean_float(meta.get("previousClose"))
+    meta_prev = clean_float(meta.get("previousClose"))
+    chart_prev = clean_float(meta.get("chartPreviousClose"))
+    prev_close = (meta_prev if used_range != "1d" else None) or chart_prev or meta_prev
     ts_list = payload_res.get("timestamp") or []
     quote_cols = (payload_res.get("indicators") or {}).get("quote") or []
     q_dict = quote_cols[0] if quote_cols and isinstance(quote_cols[0], dict) else {}
@@ -468,13 +504,17 @@ async def _fetch_index_chart_candles(
         # 期货 23×5 连续行情保留最近 40 根 15m K 线（覆盖夜盘/盘前/盘后走势）
         candles = all_candles[-40:]
     elif all_candles:
-        # 现金指数当 range=5d 回退时仅保留最后一个美东交易日的蜡烛
+        # 现金指数当 range=5d 回退时仅保留最后一个美东交易日的蜡烛，并避免误用 5 日前 chartPreviousClose
         last_et_day = datetime.fromtimestamp(all_candles[-1].ts, tz=timezone.utc).astimezone(_ET_TZ).date()
         candles = [c for c in all_candles if datetime.fromtimestamp(c.ts, tz=timezone.utc).astimezone(_ET_TZ).date() == last_et_day]
-        if len(candles) < len(all_candles) and prev_close is None:
-            prior = [c for c in all_candles if c not in candles]
-            if prior:
-                prev_close = prior[-1].close
+        prior = [c for c in all_candles if c not in candles]
+        if used_range != "1d" or len(candles) < len(all_candles):
+            prev_close = meta_prev or (prior[-1].close if prior else None) or chart_prev
+        reg_ts_raw = clean_float(meta.get("regularMarketTime"))
+        if reg_ts_raw is not None:
+            reg_et_day = datetime.fromtimestamp(int(reg_ts_raw), tz=timezone.utc).astimezone(_ET_TZ).date()
+            if reg_et_day > last_et_day and meta_prev is None:
+                prev_close = candles[-1].close
     if price is None and candles:
         price = candles[-1].close
     reg_ts = int(meta.get("regularMarketTime") or (candles[-1].ts if candles else time.time()))
