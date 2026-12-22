@@ -20,6 +20,7 @@ import { ChartStylePrimitive } from "./ChartStylePrimitive";
 import { chartSyncBus } from "./chartSyncBus";
 import { DrawingPrimitive } from "./DrawingPrimitive";
 import { PineDrawingPrimitive } from "./PineDrawingPrimitive";
+import { toPineSeriesPoints } from "./pineSeriesPoints";
 import { SessionHighlightPrimitive } from "./SessionHighlightPrimitive";
 
 const INCREMENTAL_STYLES = new Set<ChartStyle>(["candles", "hollow", "bars", "line", "line_markers", "step_line", "area", "baseline", "columns", "high_low"]);
@@ -76,13 +77,6 @@ function buildStructKey(
 
 const buildPineRevKey = (scripts: Array<{ id: string; visible: boolean; revision?: number }>) =>
   scripts.map((s) => `${s.id}:${s.visible ? 1 : 0}:${s.revision ?? 0}`).join(";");
-
-function toPineSeriesPoints(style: string | undefined, pts: Array<{ time: number; value: number | null }>) {
-  if (style === "histogram" || style === "columns" || style === "area") {
-    return pts.filter((pt): pt is { time: number; value: number } => pt.value !== null).map((pt) => ({ time: pt.time as Time, value: pt.value }));
-  }
-  return pts.map((pt) => (pt.value === null ? { time: pt.time as Time } : { time: pt.time as Time, value: pt.value }));
-}
 
 function downloadPng(canvas: HTMLCanvasElement, name: string) {
   const link = document.createElement("a"); link.download = name; link.href = canvas.toDataURL("image/png"); link.click();
@@ -533,7 +527,12 @@ export function ChartContainer({ paneId }: { paneId: string }) {
             s = chart.addSeries(AreaSeries, { lineColor: col, topColor: `${col}44`, bottomColor: `${col}05`, lineWidth: (plt.lineWidth ?? 2) as 1 | 2 | 3 | 4, priceLineVisible: false, lastValueVisible: showLast }, targetPane);
           } else {
             const ls = plt.lineStyle === "dashed" ? LineStyle.Dashed : plt.lineStyle === "dotted" ? LineStyle.Dotted : LineStyle.Solid, lw = Math.min(4, Math.max(1, plt.lineWidth ?? 2)) as 1 | 2 | 3 | 4;
-            s = chart.addSeries(LineSeries, { color: col, lineWidth: lw, lineStyle: ls, lineType: plt.style === "stepline" ? LineType.WithSteps : LineType.Simple, priceLineVisible: false, lastValueVisible: showLast }, targetPane);
+            const isPointOnly = plt.style === "circles" || plt.style === "cross";
+            s = chart.addSeries(LineSeries, {
+              color: col, lineWidth: lw, lineStyle: ls, lineType: plt.style === "stepline" ? LineType.WithSteps : LineType.Simple,
+              lineVisible: !isPointOnly, pointMarkersVisible: isPointOnly, pointMarkersRadius: isPointOnly ? Math.max(2, lw + 1) : undefined,
+              priceLineVisible: false, lastValueVisible: showLast,
+            }, targetPane);
           }
           s.setData(toPineSeriesPoints(plt.style, filtered)); added.push(s); pineEntries.push({ scriptId: sc.id, plotIdx, style: plt.style ?? "line", series: s });
           if (targetPane > 0) chart.panes()[targetPane]?.setHeight(subHeight);
