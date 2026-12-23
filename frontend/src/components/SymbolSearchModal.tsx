@@ -1,9 +1,10 @@
 import { Plus, Search, X } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { api } from "../services/api";
 import { useAppStore } from "../store/useAppStore";
 import type { SearchResult } from "../types/market";
+import { isImeConfirmEvent, pickSearchEnterSymbol } from "../utils/symbolSearch";
 
 const MARKET_FILTERS = [
   { id: "all", label: "全部" }, { id: "us_equity", label: "美股 / ETF" },
@@ -18,24 +19,74 @@ export function SymbolSearchModal() {
     }))
   );
   const [query, setQuery] = useState("");
+  const [resolvedQuery, setResolvedQuery] = useState("");
+  const [isComposing, setIsComposing] = useState(false);
   const [filter, setFilter] = useState("all");
   const [results, setResults] = useState<SearchResult[]>([]);
   const [loading, setLoading] = useState(false);
+  const composingRef = useRef(false);
+  const lastCompositionEndAtRef = useRef(0);
+  const requestSeqRef = useRef(0);
 
   useEffect(() => {
-    if (!searchModalOpen) return;
+    if (!searchModalOpen || isComposing) return;
+    const trimmed = query.trim();
+    const reqSeq = ++requestSeqRef.current;
     let active = true;
     const t = window.setTimeout(async () => {
       setLoading(true);
-      try { const r = await api.searchSymbols(query); if (active) setResults(r); }
-      catch { if (active) setResults([]); }
-      finally { if (active) setLoading(false); }
+      try {
+        const r = await api.searchSymbols(trimmed);
+        if (active && reqSeq === requestSeqRef.current) {
+          setResults(r);
+          setResolvedQuery(trimmed);
+        }
+      } catch {
+        if (active && reqSeq === requestSeqRef.current) {
+          setResults([]);
+          setResolvedQuery(trimmed);
+        }
+      } finally {
+        if (active && reqSeq === requestSeqRef.current) setLoading(false);
+      }
     }, 180);
     return () => { active = false; window.clearTimeout(t); };
-  }, [query, searchModalOpen]);
+  }, [query, searchModalOpen, isComposing]);
 
   if (!searchModalOpen) return null;
   const filtered = filter === "all" ? results : results.filter((r) => r.market_type === filter);
+
+  const handleEnter = async () => {
+    const picked = pickSearchEnterSymbol(query, resolvedQuery, filtered);
+    if (picked) {
+      setSymbol(picked);
+      setSearchModalOpen(false);
+      return;
+    }
+    const trimmed = query.trim();
+    if (!trimmed) return;
+    const reqSeq = ++requestSeqRef.current;
+    setLoading(true);
+    try {
+      const fresh = await api.searchSymbols(trimmed);
+      if (reqSeq !== requestSeqRef.current) return;
+      setResults(fresh);
+      setResolvedQuery(trimmed);
+      const freshFiltered = filter === "all" ? fresh : fresh.filter((r) => r.market_type === filter);
+      const freshPicked = pickSearchEnterSymbol(trimmed, trimmed, freshFiltered);
+      if (freshPicked) {
+        setSymbol(freshPicked);
+        setSearchModalOpen(false);
+      }
+    } catch {
+      if (reqSeq === requestSeqRef.current) {
+        setResults([]);
+        setResolvedQuery(trimmed);
+      }
+    } finally {
+      if (reqSeq === requestSeqRef.current) setLoading(false);
+    }
+  };
 
   return (
     <div className="fixed inset-0 z-50 flex items-start justify-center p-2 pt-4 sm:p-4 sm:pt-20 bg-black/60 backdrop-blur-[1px]" onClick={() => setSearchModalOpen(false)}>
@@ -44,7 +95,16 @@ export function SymbolSearchModal() {
           <Search className="w-4 h-4 text-[var(--tv-text-muted)] shrink-0" />
           <input
             autoFocus value={query} onChange={(e) => setQuery(e.target.value)}
-            onKeyDown={(e) => { if (e.key === "Escape") setSearchModalOpen(false); if (e.key === "Enter" && filtered.length) { setSymbol(filtered[0].symbol); setSearchModalOpen(false); } }}
+            onCompositionStart={() => { composingRef.current = true; setIsComposing(true); }}
+            onCompositionEnd={() => { composingRef.current = false; lastCompositionEndAtRef.current = Date.now(); setIsComposing(false); }}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") { setSearchModalOpen(false); return; }
+              if (e.key === "Enter") {
+                if (isImeConfirmEvent(e, composingRef.current, lastCompositionEndAtRef.current)) return;
+                e.preventDefault();
+                void handleEnter();
+              }
+            }}
             placeholder="输入美股、期货(GC=F)、外汇(EURUSD=X)或欧易现货/永续(BTC-USDT, BTC-USDT-SWAP)..."
             className="flex-1 min-w-0 bg-transparent text-base sm:text-sm text-[var(--tv-text)] outline-none placeholder:text-[var(--tv-text-muted)]"
           />

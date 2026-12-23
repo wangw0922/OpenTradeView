@@ -17,11 +17,12 @@ export function CompareSymbolModal() {
     }))
   );
   const [query, setQuery] = useState("");
+  const [isComposing, setIsComposing] = useState(false);
   const [results, setResults] = useState<SearchResult[]>([]);
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
-    if (!compareModalOpen) return;
+    if (!compareModalOpen || isComposing) return;
     let dead = false;
     const t = window.setTimeout(async () => {
       setLoading(true);
@@ -30,7 +31,7 @@ export function CompareSymbolModal() {
       finally { if (!dead) setLoading(false); }
     }, 180);
     return () => { dead = true; window.clearTimeout(t); };
-  }, [compareModalOpen, query]);
+  }, [compareModalOpen, query, isComposing]);
 
   if (!compareModalOpen) return null;
 
@@ -39,7 +40,14 @@ export function CompareSymbolModal() {
       <div className="p-3 border-b border-[var(--tv-border)] space-y-2.5 text-xs">
         <div className="flex items-center gap-2 px-2.5 py-1.5 rounded bg-[var(--tv-bg)] border border-[var(--tv-border)] focus-within:border-[var(--tv-accent)]">
           <Search className="w-3.5 h-3.5 text-[var(--tv-text-muted)]" />
-          <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="输入股票 / ETF / 期货 / 加密货币代码..." className="flex-1 bg-transparent outline-none text-base sm:text-xs text-[var(--tv-text)]" />
+          <input
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            onCompositionStart={() => setIsComposing(true)}
+            onCompositionEnd={() => setIsComposing(false)}
+            placeholder="输入股票 / ETF / 期货 / 加密货币代码..."
+            className="flex-1 bg-transparent outline-none text-base sm:text-xs text-[var(--tv-text)]"
+          />
         </div>
         <div className="flex flex-wrap gap-1.5">
           {BENCHMARKS.filter((s) => s !== pane.symbol).map((sym) => {
