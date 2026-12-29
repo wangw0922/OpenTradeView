@@ -181,7 +181,7 @@ export function BacktestLabPanel() {
               <EquitySvgChart points={activeRun.equity_curve} initialCash={Number(initialCash) || 100000} />
             </div>
             <div className="flex-1 min-h-24 overflow-auto rounded border border-[var(--tv-border)]/70 bg-[var(--tv-bg)]">
-              <table className="w-full min-w-[480px] text-[11px] font-mono">
+              <table className="w-full min-w-[560px] text-[11px] font-mono">
                 <thead className="sticky top-0 bg-[var(--tv-panel)] text-[var(--tv-text-muted)]">
                   <tr className="text-left"><th className="px-2 py-1">方向</th><th className="px-2 py-1">开仓时间</th><th className="px-2 py-1">开仓价</th><th className="px-2 py-1">平仓时间</th><th className="px-2 py-1">平仓价</th><th className="px-2 py-1 text-right">盈亏 / 收益率</th></tr>
                 </thead>
@@ -189,9 +189,9 @@ export function BacktestLabPanel() {
                   {activeRun.trades.map((tr, idx) => (
                     <tr key={idx} className="border-t border-[var(--tv-border)]/40">
                       <td className={`px-2 py-1 ${tr.side === "long" ? "text-[#26a69a]" : "text-[#ef5350]"}`}>{tr.side === "long" ? "做多" : "做空"}</td>
-                      <td className="px-2 py-1">{formatUnixTime(tr.entry_time, timezone, true)}</td>
+                      <td className="px-2 py-1 whitespace-nowrap">{formatUnixTime(tr.entry_time, timezone, true, true)}</td>
                       <td className="px-2 py-1">{formatPrice(tr.entry_price)}</td>
-                      <td className="px-2 py-1">{formatUnixTime(tr.exit_time, timezone, true)}</td>
+                      <td className="px-2 py-1 whitespace-nowrap">{formatUnixTime(tr.exit_time, timezone, true, true)}</td>
                       <td className="px-2 py-1">{formatPrice(tr.exit_price)}</td>
                       <td className={`px-2 py-1 text-right ${tr.pnl >= 0 ? "text-[#26a69a]" : "text-[#ef5350]"}`}>{tr.pnl >= 0 ? "+" : ""}{tr.pnl.toFixed(2)} ({tr.return_pct.toFixed(2)}%)</td>
                     </tr>

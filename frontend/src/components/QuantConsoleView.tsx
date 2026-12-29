@@ -1668,6 +1668,7 @@ export function QuantConsoleView() {
                       <thead className="bg-[var(--tv-bg)] text-[var(--tv-text-muted)] sticky top-0">
                         <tr>
                           <th className="p-2">标的</th>
+                          <th className="p-2">开仓时间</th>
                           <th className="p-2">平仓时间</th>
                           <th className="p-2">方向/杠杆</th>
                           <th className="p-2">开仓价</th>
@@ -1682,7 +1683,8 @@ export function QuantConsoleView() {
                         {backtestRes.trades.slice(-20).reverse().map((tr, i) => (
                           <tr key={i} className="border-t border-[var(--tv-border)]/60">
                             <td className="p-2 font-mono font-medium">{tr.symbol}</td>
-                            <td className="p-2 font-mono text-[var(--tv-text-muted)] whitespace-nowrap">{formatUnixTime(tr.exit_time, timezone)}</td>
+                            <td className="p-2 font-mono text-[var(--tv-text-muted)] whitespace-nowrap">{formatUnixTime(tr.entry_time, timezone, true, true)}</td>
+                            <td className="p-2 font-mono text-[var(--tv-text-muted)] whitespace-nowrap">{formatUnixTime(tr.exit_time, timezone, true, true)}</td>
                             <td className={`p-2 ${tr.side === "long" ? "text-[#26a69a]" : "text-[#ef5350]"}`}>{tr.side === "long" ? "做多" : "做空"} {tr.leverage}x</td>
                             <td className="p-2 font-mono">{formatPrice(tr.entry_price)}</td>
                             <td className="p-2 font-mono">{formatPrice(tr.exit_price)}</td>

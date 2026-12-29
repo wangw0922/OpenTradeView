@@ -1,16 +1,17 @@
 import type { TimezoneMode } from "../types/market";
 
-export function formatUnixTime(tsSec: number, timezone: TimezoneMode, withDate = true): string {
+export function formatUnixTime(tsSec: number, timezone: TimezoneMode, withDate = true, withYear = false): string {
   const date = new Date(tsSec * 1000);
   const tz = timezone === "local" ? undefined : timezone;
   const opts: Intl.DateTimeFormatOptions = withDate
     ? {
         timeZone: tz,
+        ...(withYear ? { year: "numeric" as const } : {}),
         month: "2-digit",
         day: "2-digit",
         hour: "2-digit",
         minute: "2-digit",
-        hour12: false,
+        hourCycle: "h23",
       }
     : {
         timeZone: tz,
