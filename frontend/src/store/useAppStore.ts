@@ -36,7 +36,12 @@ const paneAbortMap = new Map<string, AbortController>(), paneReqSeq = new Map<st
 const LIVE_PINE_THROTTLE_MS = 4000, LIVE_PINE_NEW_BAR_DELAY_MS = 300;
 const MAX_PANE_BARS = 3000, HIBERNATE_KEEP_BARS = 120;
 let pineRevisionSeq = 0, livePineTimer: ReturnType<typeof setTimeout> | null = null, livePineLastRunAt = 0, livePineRunning = false, livePinePending = false;
-let hibernatedPanes = false, hibernatedPine = false;
+let hibernatedPanes = false, hibernatedPine = false, scriptsHydrated = false;
+
+function readPersistedIndicators(): IndicatorConfig[] | undefined {
+  const saved = lsGetJson<IndicatorConfig[] | null>(KEYS.paneIndicators, null, Array.isArray);
+  return saved === null ? undefined : saved;
+}
 
 function clearLivePineSchedule() {
   if (livePineTimer) { clearTimeout(livePineTimer); livePineTimer = null; }
@@ -220,7 +225,7 @@ export const useAppStore = create<AppState>((set, get) => {
   return {
     layoutId: "default", layoutName: "默认工作区", savedLayouts: [], splitMode: "1",
     syncOptions: { symbol: false, interval: false, crosshair: true, timeRange: false },
-    panes: [makePane("pane-1", "AAPL", "5m")], activePaneId: "pane-1",
+    panes: [makePane("pane-1", "AAPL", "5m", readPersistedIndicators())], activePaneId: "pane-1",
     showSessionHighlight: true, timezone: "America/New_York", theme: "dark", colorScheme: "intl",
     activeTool: "crosshair", magnetMode: "off", stayInDrawingMode: false, allDrawingsLocked: false, allDrawingsVisible: true,
     visibilityLayers: { drawings: true, indicators: true, scriptsAndPositions: true },
@@ -323,11 +328,14 @@ export const useAppStore = create<AppState>((set, get) => {
     loadScripts: async () => {
       const list = await api.listScripts();
       set((s) => ({ scripts: list, activeScriptId: s.activeScriptId && list.some((x) => x.id === s.activeScriptId) ? s.activeScriptId : list[0]?.id ?? null }));
-      const mountedList = list.filter((sc) => sc.engine === "pine" && sc.mounted).sort((a, b) => (a.mount_order ?? 0) - (b.mount_order ?? 0));
-      if (mountedList.length > 0 && get().mountedScripts.length === 0) {
-        const hasBars = Boolean(getActivePane(get())?.bars.length);
-        set({ mountedScripts: mountedList.map((sc) => emptyMountedOverlay(sc.id, sc.id, sc.name, sc.code, sc.inputs ?? {}, hasBars)) });
-        if (hasBars) void get().rerunMountedScripts();
+      if (!scriptsHydrated) {
+        scriptsHydrated = true;
+        const mountedList = list.filter((sc) => sc.engine === "pine" && sc.mounted).sort((a, b) => (a.mount_order ?? 0) - (b.mount_order ?? 0));
+        if (mountedList.length > 0 && get().mountedScripts.length === 0) {
+          const hasBars = Boolean(getActivePane(get())?.bars.length);
+          set({ mountedScripts: mountedList.map((sc) => emptyMountedOverlay(sc.id, sc.id, sc.name, sc.code, sc.inputs ?? {}, hasBars)) });
+          if (hasBars) void get().rerunMountedScripts();
+        }
       }
     },
     createScript: async (name, engine, code, extra) => { const c = await api.createScript({ name, engine, code, ...extra }); set((s) => ({ scripts: [c, ...s.scripts], activeScriptId: c.id })); return c; },
@@ -393,8 +401,17 @@ export const useAppStore = create<AppState>((set, get) => {
       }
     },
     unmountScript: async (id) => {
-      set((s) => ({ mountedScripts: s.mountedScripts.filter((m) => m.id !== id), scriptOverlay: id === "backtest-overlay" ? null : s.scriptOverlay, editingInputsScriptId: s.editingInputsScriptId === id ? null : s.editingInputsScriptId }));
-      if (get().scripts.some((s) => s.id === id)) await get().saveScript(id, { mounted: false });
+      scriptsHydrated = true;
+      const target = get().mountedScripts.find((m) => m.id === id);
+      const persistId = target?.scriptId ?? (get().scripts.some((s) => s.id === id) ? id : null);
+      scriptRunSeq.set(id, (scriptRunSeq.get(id) ?? 0) + 1);
+      set((s) => ({
+        mountedScripts: s.mountedScripts.filter((m) => m.id !== id),
+        scripts: persistId ? s.scripts.map((sc) => (sc.id === persistId ? { ...sc, mounted: false } : sc)) : s.scripts,
+        scriptOverlay: id === "backtest-overlay" ? null : s.scriptOverlay,
+        editingInputsScriptId: s.editingInputsScriptId === id ? null : s.editingInputsScriptId,
+      }));
+      if (persistId) await get().saveScript(persistId, { mounted: false });
     },
     toggleMountedScriptVisible: (id) => set((s) => ({
       mountedScripts: s.mountedScripts.map((m) => (m.id === id ? { ...m, visible: !m.visible } : m)),
@@ -773,13 +790,49 @@ export const useAppStore = create<AppState>((set, get) => {
       void get().loadAllPanesData(false);
     },
 
-    toggleIndicator: (id) => patchActivePane((p) => ({ ...p, indicators: p.indicators.map((ind) => (ind.id === id ? { ...ind, visible: !ind.visible } : ind)) })),
-    addIndicator: (kind) => patchActivePane((p) => {
-      const tpl = INDICATOR_TEMPLATES[kind], existing = p.indicators.find((i) => i.kind === kind);
-      return { ...p, indicators: existing ? p.indicators.map((i) => (i.id === existing.id ? { ...i, visible: true } : i)) : [...p.indicators, { id: `${kind.toLowerCase()}-${Date.now()}`, kind, name: tpl.name, pane: tpl.pane, visible: true, params: { ...tpl.params } }] };
-    }),
-    updateIndicatorParams: (id, params) => patchActivePane((p) => ({ ...p, indicators: p.indicators.map((ind) => (ind.id === id ? { ...ind, params: { ...ind.params, ...params } } : ind)) })),
-    removeIndicator: (id) => patchActivePane((p) => ({ ...p, indicators: p.indicators.filter((ind) => ind.id !== id) })),
+    toggleIndicator: (id) => {
+      patchActivePane((p) => ({ ...p, indicators: p.indicators.map((ind) => (ind.id === id ? { ...ind, visible: !ind.visible } : ind)) }));
+      const st = get(), active = getActivePane(st);
+      if (active) {
+        lsSet(KEYS.paneIndicators, JSON.stringify(active.indicators));
+        if (st.savedLayouts.some((l) => l.id === st.layoutId)) {
+          void api.saveLayout(st.layoutId, st.layoutName, { splitMode: st.splitMode, syncOptions: st.syncOptions, activePaneId: st.activePaneId, panes: st.panes.map((p) => ({ id: p.id, symbol: p.symbol, interval: p.interval, sessionMode: p.sessionMode, chartStyle: p.chartStyle, indicators: p.indicators })) }).catch(() => undefined);
+        }
+      }
+    },
+    addIndicator: (kind) => {
+      patchActivePane((p) => {
+        const tpl = INDICATOR_TEMPLATES[kind], existing = p.indicators.find((i) => i.kind === kind);
+        return { ...p, indicators: existing ? p.indicators.map((i) => (i.id === existing.id ? { ...i, visible: true } : i)) : [...p.indicators, { id: `${kind.toLowerCase()}-${Date.now()}`, kind, name: tpl.name, pane: tpl.pane, visible: true, params: { ...tpl.params } }] };
+      });
+      const st = get(), active = getActivePane(st);
+      if (active) {
+        lsSet(KEYS.paneIndicators, JSON.stringify(active.indicators));
+        if (st.savedLayouts.some((l) => l.id === st.layoutId)) {
+          void api.saveLayout(st.layoutId, st.layoutName, { splitMode: st.splitMode, syncOptions: st.syncOptions, activePaneId: st.activePaneId, panes: st.panes.map((p) => ({ id: p.id, symbol: p.symbol, interval: p.interval, sessionMode: p.sessionMode, chartStyle: p.chartStyle, indicators: p.indicators })) }).catch(() => undefined);
+        }
+      }
+    },
+    updateIndicatorParams: (id, params) => {
+      patchActivePane((p) => ({ ...p, indicators: p.indicators.map((ind) => (ind.id === id ? { ...ind, params: { ...ind.params, ...params } } : ind)) }));
+      const st = get(), active = getActivePane(st);
+      if (active) {
+        lsSet(KEYS.paneIndicators, JSON.stringify(active.indicators));
+        if (st.savedLayouts.some((l) => l.id === st.layoutId)) {
+          void api.saveLayout(st.layoutId, st.layoutName, { splitMode: st.splitMode, syncOptions: st.syncOptions, activePaneId: st.activePaneId, panes: st.panes.map((p) => ({ id: p.id, symbol: p.symbol, interval: p.interval, sessionMode: p.sessionMode, chartStyle: p.chartStyle, indicators: p.indicators })) }).catch(() => undefined);
+        }
+      }
+    },
+    removeIndicator: (id) => {
+      patchActivePane((p) => ({ ...p, indicators: p.indicators.filter((ind) => ind.id !== id) }));
+      const st = get(), active = getActivePane(st);
+      if (active) {
+        lsSet(KEYS.paneIndicators, JSON.stringify(active.indicators));
+        if (st.savedLayouts.some((l) => l.id === st.layoutId)) {
+          void api.saveLayout(st.layoutId, st.layoutName, { splitMode: st.splitMode, syncOptions: st.syncOptions, activePaneId: st.activePaneId, panes: st.panes.map((p) => ({ id: p.id, symbol: p.symbol, interval: p.interval, sessionMode: p.sessionMode, chartStyle: p.chartStyle, indicators: p.indicators })) }).catch(() => undefined);
+        }
+      }
+    },
 
     addDrawing: async (paneId, toolType, points, style) => {
       const pane = get().panes.find((p) => p.id === paneId); if (!pane) return;
@@ -873,7 +926,9 @@ export const useAppStore = create<AppState>((set, get) => {
     },
     applyLayoutById: async (id, opts) => {
       const layout = await api.getLayout(id), cfg = layout.config;
-      const restored = cfg.panes.map((pc) => { const p = makePane(pc.id, pc.symbol, pc.interval, pc.indicators?.length ? pc.indicators : undefined); p.sessionMode = pc.sessionMode ?? "eth"; p.chartStyle = pc.chartStyle ?? "candles"; return p; });
+      const restored = cfg.panes.map((pc) => { const p = makePane(pc.id, pc.symbol, pc.interval, Array.isArray(pc.indicators) ? pc.indicators : undefined); p.sessionMode = pc.sessionMode ?? "eth"; p.chartStyle = pc.chartStyle ?? "candles"; return p; });
+      const activeRestored = restored.find((p) => p.id === cfg.activePaneId) ?? restored[0];
+      if (activeRestored) lsSet(KEYS.paneIndicators, JSON.stringify(activeRestored.indicators));
       set({ layoutId: layout.id, layoutName: layout.name, splitMode: cfg.splitMode, syncOptions: cfg.syncOptions, panes: restored, activePaneId: restored.some((p) => p.id === cfg.activePaneId) ? cfg.activePaneId : restored[0]?.id || "pane-1", selectedDrawingId: null });
       if (opts?.loadData !== false) await get().loadAllPanesData(false);
     },

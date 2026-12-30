@@ -31,8 +31,8 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
   return res.json() as Promise<T>;
 }
 
-const jsonReq = <T>(url: string, method: "POST" | "PUT" | "PATCH" | "DELETE", body?: unknown, signal?: AbortSignal) =>
-  request<T>(url, { method, ...(body !== undefined ? { body: JSON.stringify(body) } : {}), ...(signal ? { signal } : {}) });
+const jsonReq = <T>(url: string, method: "POST" | "PUT" | "PATCH" | "DELETE", body?: unknown, signal?: AbortSignal, keepalive?: boolean) =>
+  request<T>(url, { method, ...(body !== undefined ? { body: JSON.stringify(body) } : {}), ...(signal ? { signal } : {}), ...(keepalive ? { keepalive: true } : {}) });
 
 const enc = encodeURIComponent;
 
@@ -81,7 +81,7 @@ export const api = {
 
   listLayouts: () => request<LayoutRecord[]>("/api/layouts"),
   getLayout: (id: string) => request<LayoutRecord>(`/api/layouts/${enc(id)}`),
-  saveLayout: (id: string, name: string, config: LayoutConfig) => jsonReq<LayoutRecord>(`/api/layouts/${enc(id)}`, "PUT", { name, config }),
+  saveLayout: (id: string, name: string, config: LayoutConfig) => jsonReq<LayoutRecord>(`/api/layouts/${enc(id)}`, "PUT", { name, config }, undefined, true),
   deleteLayout: (id: string) => jsonReq<{ deleted: string }>(`/api/layouts/${enc(id)}`, "DELETE"),
 
   listScripts: () => request<ScriptRecord[]>("/api/scripts"),
@@ -93,7 +93,7 @@ export const api = {
   updateScript: (id: string, payload: {
     name?: string; code?: string; params?: Record<string, unknown>;
     source_url?: string; inputs?: Record<string, unknown>; mounted?: boolean; mount_order?: number;
-  }) => jsonReq<ScriptRecord>(`/api/scripts/${enc(id)}`, "PUT", payload),
+  }) => jsonReq<ScriptRecord>(`/api/scripts/${enc(id)}`, "PUT", payload, undefined, true),
   deleteScript: (id: string) => jsonReq<{ deleted: string }>(`/api/scripts/${enc(id)}`, "DELETE"),
 
   runBacktest: (payload: {

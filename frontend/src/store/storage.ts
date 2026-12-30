@@ -6,6 +6,7 @@ export const KEYS = {
   chartSettings: "openview_chart_settings",
   rightDrawerOpen: "openview_right_drawer_open",
   rightDrawerWidth: "openview_right_drawer_width",
+  paneIndicators: "openview_pane_indicators",
 } as const;
 
 export const DEFAULT_CHART_SETTINGS: ChartAppearanceSettings = {
