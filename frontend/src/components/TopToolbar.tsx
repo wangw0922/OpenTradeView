@@ -2,7 +2,7 @@ import {
   Activity, AlignEndHorizontal, AreaChart, ArrowUpDown, BarChart3, Bell, Bookmark, Bot, Calendar, Camera,
   CandlestickChart, ChevronDown, CirclePlus, FileCode2, GitCommitHorizontal, Grid3x3, Layers, LayoutGrid,
   Map as MapIcon, Maximize, Minimize, Moon, Redo2, RefreshCw, Rewind, Save, Search, Settings, SlidersHorizontal,
-  Star, Sun, Trash2, TrendingUp, Undo2, X,
+  Star, Sun, Trash2, TrendingUp, Undo2, X, Filter,
 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
@@ -79,8 +79,8 @@ export function TopToolbar() {
   const {
     splitMode, syncOptions, layoutId, layoutName, savedLayouts, layoutToast, showSessionHighlight, timezone,
     theme, colorScheme, showEventMarkers, replay, alerts, drawingUndoStack, drawingRedoStack, favoriteIntervals,
-    compareSymbols, indicatorTemplates, bottomDrawerOpen, bottomTab, marketOverviewOpen, heatmapFullscreen, quantFullscreen, quantRunningCount,
-    setInterval, setMarketOverviewOpen, setHeatmapFullscreen, setQuantFullscreen, toggleFavoriteInterval, setSessionMode, toggleSessionHighlight,
+    compareSymbols, indicatorTemplates, bottomDrawerOpen, bottomTab, marketOverviewOpen, heatmapFullscreen, quantFullscreen, ggFullscreen, quantRunningCount,
+    setInterval, setMarketOverviewOpen, setHeatmapFullscreen, setQuantFullscreen, setGGFullscreen, toggleFavoriteInterval, setSessionMode, toggleSessionHighlight,
     toggleEventMarkers, startReplaySelection, exitReplay, openAlertCreator, undoDrawing, redoDrawing,
     setChartStyle, setTimezone, toggleTheme, toggleColorScheme, setSearchModalOpen, setIndicatorModalOpen,
     setPineImportModalOpen, setChartSettingsModalOpen, setCompareModalOpen, setBottomDrawer, loadPaneData,
@@ -94,8 +94,8 @@ export function TopToolbar() {
       replay: s.replay, alerts: s.alerts, drawingUndoStack: s.drawingUndoStack, drawingRedoStack: s.drawingRedoStack,
       favoriteIntervals: s.favoriteIntervals, compareSymbols: s.compareSymbols, indicatorTemplates: s.indicatorTemplates,
       bottomDrawerOpen: s.bottomDrawerOpen, bottomTab: s.bottomTab, marketOverviewOpen: s.marketOverviewOpen, heatmapFullscreen: s.heatmapFullscreen,
-      quantFullscreen: s.quantFullscreen, quantRunningCount: s.quantRunningCount,
-      setInterval: s.setInterval, setMarketOverviewOpen: s.setMarketOverviewOpen, setHeatmapFullscreen: s.setHeatmapFullscreen, setQuantFullscreen: s.setQuantFullscreen, toggleFavoriteInterval: s.toggleFavoriteInterval,
+      quantFullscreen: s.quantFullscreen, ggFullscreen: s.ggFullscreen, quantRunningCount: s.quantRunningCount,
+      setInterval: s.setInterval, setMarketOverviewOpen: s.setMarketOverviewOpen, setHeatmapFullscreen: s.setHeatmapFullscreen, setQuantFullscreen: s.setQuantFullscreen, setGGFullscreen: s.setGGFullscreen, toggleFavoriteInterval: s.toggleFavoriteInterval,
       setSessionMode: s.setSessionMode, toggleSessionHighlight: s.toggleSessionHighlight, toggleEventMarkers: s.toggleEventMarkers,
       startReplaySelection: s.startReplaySelection, exitReplay: s.exitReplay, openAlertCreator: s.openAlertCreator,
       undoDrawing: s.undoDrawing, redoDrawing: s.redoDrawing, setChartStyle: s.setChartStyle, setTimezone: s.setTimezone,
@@ -338,6 +338,7 @@ export function TopToolbar() {
           </div>
           <button onClick={() => setMarketOverviewOpen(!marketOverviewOpen)} className={`flex items-center gap-1 px-1.5 py-1 rounded border cursor-pointer transition whitespace-nowrap ${marketOverviewOpen ? "bg-[#0ea5e9] text-white border-[#0ea5e9] font-medium" : "border-[var(--tv-border)] text-[#38bdf8] hover:border-[#38bdf8]"}`} title="展开或收起美股四大指数与市场宽度大盘看板" aria-label="美股大盘"><BarChart3 className="w-3.5 h-3.5" /><span>大盘</span></button>
           <button onClick={() => setHeatmapFullscreen(!heatmapFullscreen)} className={`p-1.5 rounded cursor-pointer transition ${heatmapFullscreen ? "bg-[var(--tv-accent)] text-white" : "hover:bg-[var(--tv-panel-hover)] text-[#26a69a]"}`} title="全屏大盘云图 (Market Heatmap)" aria-label="大盘云图"><MapIcon className="w-3.5 h-3.5" /></button>
+          <button onClick={() => setGGFullscreen(!ggFullscreen)} className={`flex items-center gap-1 px-1.5 py-1 rounded border cursor-pointer transition whitespace-nowrap ${ggFullscreen ? "bg-[var(--tv-accent)] text-white border-[var(--tv-accent)] font-medium" : "border-[#3b82f6]/50 text-[#60a5fa] hover:bg-[#3b82f6]/12"}`} title="打开 Top 500 GG 美股选股器（底部变蓝 / 顶部变红）" aria-label="GG 选股"><Filter className="w-3.5 h-3.5" /><span>GG选股</span></button>
           <button onClick={() => setQuantFullscreen(!quantFullscreen)} className={`flex items-center gap-1 px-1.5 py-1 rounded border cursor-pointer transition whitespace-nowrap ${quantFullscreen ? "bg-[var(--tv-accent)] text-white border-[var(--tv-accent)] font-medium" : "border-[#26a69a]/50 text-[#26a69a] hover:bg-[#26a69a]/12"}`} title="打开欧易全自动量化控制台"><Bot className="w-3.5 h-3.5" /><span>量化<span className="hidden 2xl:inline">控制台</span></span>{quantRunningCount > 0 && <span className="px-1 rounded-full bg-[#26a69a] text-white text-[10px] font-mono">{quantRunningCount}</span>}</button>
           <button onClick={() => setBottomDrawer(!isPaperOpen, "paper")} className={`flex items-center gap-1 px-1.5 py-1 rounded border cursor-pointer transition whitespace-nowrap ${isPaperOpen ? "bg-[var(--tv-accent)] text-white border-[var(--tv-accent)] font-medium" : "border-[var(--tv-border)] text-[var(--tv-text)] hover:border-[var(--tv-accent)]"}`} title="打开实时纸面模拟交易面板"><TrendingUp className="w-3.5 h-3.5" /><span>交易</span></button>
           <button onClick={() => void loadPaneData(pane.id, true)} className="p-1.5 rounded hover:bg-[var(--tv-panel-hover)] text-[var(--tv-text-muted)] hover:text-[var(--tv-text)] cursor-pointer" title="刷新当前分屏最新数据"><RefreshCw className={`w-3.5 h-3.5 ${barsLoading ? "animate-spin text-[var(--tv-accent)]" : ""}`} /></button>
@@ -353,6 +354,7 @@ export function TopToolbar() {
             {pct !== null && <span className={`font-mono text-[11px] shrink-0 ${isUp ? upCls : downCls}`}>{isUp ? "+" : ""}{pct.toFixed(2)}%</span>}
           </button>
           <div className="flex items-center gap-0.5 shrink-0">
+            <button onClick={() => setGGFullscreen(true)} aria-label="GG 选股" title="GG 选股器" className="touch-target w-8 h-9 flex items-center justify-center rounded hover:bg-[var(--tv-panel-hover)] text-[#60a5fa] cursor-pointer"><Filter className="w-4 h-4" /></button>
             <button onClick={() => setQuantFullscreen(true)} aria-label="量化控制台" title="欧易量化控制台" className="touch-target relative w-8 h-9 flex items-center justify-center rounded hover:bg-[var(--tv-panel-hover)] text-[#26a69a] cursor-pointer">
               <Bot className="w-4 h-4" />
               {quantRunningCount > 0 && <span className="absolute top-1 right-1 min-w-3.5 h-3.5 px-1 rounded-full bg-[#26a69a] text-white text-[9px] font-bold flex items-center justify-center">{quantRunningCount}</span>}

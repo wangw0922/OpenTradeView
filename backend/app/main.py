@@ -15,7 +15,7 @@ from app.providers.base import MarketDataProvider
 from app.providers.composite import CompositeMarketDataProvider
 from app.providers.okx import OkxProvider
 from app.providers.yahoo import YahooProvider
-from app.routers import alerts, backtest, drawings, layouts, market, market_hub, notes, paper, quant, scripts, templates, watchlist, ws
+from app.routers import alerts, backtest, drawings, gg_screener, layouts, market, market_hub, notes, paper, quant, scripts, templates, watchlist, ws
 from app.services.alert_engine import AlertEngine
 from app.services.archiver import BackgroundArchiver
 from app.services.bar_store import BarStoreService
@@ -150,6 +150,7 @@ def create_app(
         quant.router,
         notes.router,
         market_hub.router,
+        gg_screener.router,
         ws.router,
     ):
         app.include_router(r)

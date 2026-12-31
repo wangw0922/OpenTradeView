@@ -27,23 +27,24 @@ const CompareSymbolModal = lazy(() => import("./components/CompareSymbolModal").
 const MarketHeatmapView = lazy(() => import("./components/MarketHeatmapView").then((m) => ({ default: m.MarketHeatmapView })));
 const MarketOverviewPanel = lazy(() => import("./components/MarketOverviewPanel").then((m) => ({ default: m.MarketOverviewPanel })));
 const QuantConsoleView = lazy(() => import("./components/QuantConsoleView").then((m) => ({ default: m.QuantConsoleView })));
+const GGScreenerView = lazy(() => import("./components/GGScreenerView").then((m) => ({ default: m.GGScreenerView })));
 
 export default function App() {
   const activePane = useActivePane();
   const {
-    authChecked, authRequired, authenticated, panes, watchlist, quotes, splitMode, selectedDrawingId, marketOverviewOpen, heatmapFullscreen, quantFullscreen, activeWatchlistGroupId,
+    authChecked, authRequired, authenticated, panes, watchlist, quotes, splitMode, selectedDrawingId, marketOverviewOpen, heatmapFullscreen, quantFullscreen, ggFullscreen, activeWatchlistGroupId,
     searchModalOpen, indicatorModalOpen, pineImportModalOpen, editingInputsScriptId, chartSettingsModalOpen, compareModalOpen,
     checkAuth, loadWatchlist, loadWatchlistGroups, loadHeatmapPresets, bootstrapDefaultLayout,
     loadAlerts, loadScripts, loadIndicatorTemplates, loadPaperAccount,
     upsertQuotesBatch, upsertLiveBar, setStreamStatus, pushAlertToast, setQuantRunningCount, bumpQuantUpdateSeq, showToast,
     setSearchModalOpen, setPineImportModalOpen, setEditingInputsScriptId, setChartSettingsModalOpen,
-    setCompareModalOpen, setMarketOverviewOpen, setHeatmapFullscreen, setQuantFullscreen, setSplitMode, setSymbol, setInterval, setSessionMode,
+    setCompareModalOpen, setMarketOverviewOpen, setHeatmapFullscreen, setQuantFullscreen, setGGFullscreen, setSplitMode, setSymbol, setInterval, setSessionMode,
     setActiveTool, deleteDrawing, undoDrawing, redoDrawing, exitReplay,
   } = useAppStore(
     useShallow((s) => ({
       authChecked: s.authChecked, authRequired: s.authRequired, authenticated: s.authenticated,
       panes: s.panes, watchlist: s.watchlist, quotes: s.quotes, splitMode: s.splitMode, selectedDrawingId: s.selectedDrawingId,
-      marketOverviewOpen: s.marketOverviewOpen, heatmapFullscreen: s.heatmapFullscreen, quantFullscreen: s.quantFullscreen, activeWatchlistGroupId: s.activeWatchlistGroupId,
+      marketOverviewOpen: s.marketOverviewOpen, heatmapFullscreen: s.heatmapFullscreen, quantFullscreen: s.quantFullscreen, ggFullscreen: s.ggFullscreen, activeWatchlistGroupId: s.activeWatchlistGroupId,
       searchModalOpen: s.searchModalOpen, indicatorModalOpen: s.indicatorModalOpen,
       pineImportModalOpen: s.pineImportModalOpen, editingInputsScriptId: s.editingInputsScriptId,
       chartSettingsModalOpen: s.chartSettingsModalOpen, compareModalOpen: s.compareModalOpen,
@@ -56,7 +57,7 @@ export default function App() {
       setSearchModalOpen: s.setSearchModalOpen, setPineImportModalOpen: s.setPineImportModalOpen,
       setEditingInputsScriptId: s.setEditingInputsScriptId, setChartSettingsModalOpen: s.setChartSettingsModalOpen,
       setCompareModalOpen: s.setCompareModalOpen, setMarketOverviewOpen: s.setMarketOverviewOpen,
-      setHeatmapFullscreen: s.setHeatmapFullscreen, setQuantFullscreen: s.setQuantFullscreen,
+      setHeatmapFullscreen: s.setHeatmapFullscreen, setQuantFullscreen: s.setQuantFullscreen, setGGFullscreen: s.setGGFullscreen,
       setSplitMode: s.setSplitMode, setSymbol: s.setSymbol, setInterval: s.setInterval, setSessionMode: s.setSessionMode,
       setActiveTool: s.setActiveTool, deleteDrawing: s.deleteDrawing, undoDrawing: s.undoDrawing,
       redoDrawing: s.redoDrawing, exitReplay: s.exitReplay,
@@ -77,7 +78,7 @@ export default function App() {
     void bootstrapDefaultLayout(initialRoute).finally(() => {
       const st = useAppStore.getState();
       const pane = st.panes.find((p) => p.id === st.activePaneId) ?? st.panes[0];
-      const view = st.quantFullscreen ? "quant" : st.heatmapFullscreen ? "heatmap" : "chart";
+      const view = st.ggFullscreen ? "gg" : st.quantFullscreen ? "quant" : st.heatmapFullscreen ? "heatmap" : "chart";
       const canonical = buildRouteUrl({
         view,
         symbol: pane?.symbol ?? "AAPL",
@@ -197,13 +198,13 @@ export default function App() {
   }, [authChecked, authRequired, authenticated]);
 
   const currentRouteState = useMemo<AppRouteState>(() => ({
-    view: quantFullscreen ? "quant" : heatmapFullscreen ? "heatmap" : "chart",
+    view: ggFullscreen ? "gg" : quantFullscreen ? "quant" : heatmapFullscreen ? "heatmap" : "chart",
     symbol: activePane.symbol,
     interval: activePane.interval,
     sessionMode: activePane.sessionMode,
     overview: marketOverviewOpen,
     splitMode,
-  }), [quantFullscreen, heatmapFullscreen, activePane.symbol, activePane.interval, activePane.sessionMode, marketOverviewOpen, splitMode]);
+  }), [ggFullscreen, quantFullscreen, heatmapFullscreen, activePane.symbol, activePane.interval, activePane.sessionMode, marketOverviewOpen, splitMode]);
 
   useEffect(() => {
     const activeQuote = quotes[currentRouteState.symbol] ?? null;
@@ -231,13 +232,20 @@ export default function App() {
         if (parsed.view === "heatmap") {
           if (!st.heatmapFullscreen) setHeatmapFullscreen(true);
           if (st.quantFullscreen) setQuantFullscreen(false);
+          if (st.ggFullscreen) setGGFullscreen(false);
           if (typeof parsed.overview === "boolean" && st.marketOverviewOpen !== parsed.overview) setMarketOverviewOpen(parsed.overview);
         } else if (parsed.view === "quant") {
           if (!st.quantFullscreen) setQuantFullscreen(true);
           if (st.heatmapFullscreen) setHeatmapFullscreen(false);
+          if (st.ggFullscreen) setGGFullscreen(false);
+        } else if (parsed.view === "gg") {
+          if (!st.ggFullscreen) setGGFullscreen(true);
+          if (st.heatmapFullscreen) setHeatmapFullscreen(false);
+          if (st.quantFullscreen) setQuantFullscreen(false);
         } else {
           if (st.heatmapFullscreen) setHeatmapFullscreen(false);
           if (st.quantFullscreen) setQuantFullscreen(false);
+          if (st.ggFullscreen) setGGFullscreen(false);
           if (typeof parsed.overview === "boolean" && st.marketOverviewOpen !== parsed.overview) {
             setMarketOverviewOpen(parsed.overview);
           } else if (parsed.overview === undefined && st.marketOverviewOpen) {
@@ -258,7 +266,7 @@ export default function App() {
     return () => window.removeEventListener("popstate", onPopState);
   }, [
     authChecked, authRequired, authenticated,
-    setHeatmapFullscreen, setQuantFullscreen, setMarketOverviewOpen, setSplitMode, setSymbol, setInterval, setSessionMode,
+    setHeatmapFullscreen, setQuantFullscreen, setGGFullscreen, setMarketOverviewOpen, setSplitMode, setSymbol, setInterval, setSessionMode,
   ]);
 
   useEffect(() => {
@@ -282,7 +290,7 @@ export default function App() {
       if (e.key === "Escape") {
         setActiveTool("crosshair"); setSearchModalOpen(false); setPineImportModalOpen(false);
         setEditingInputsScriptId(null); setChartSettingsModalOpen(false); setCompareModalOpen(false);
-        setHeatmapFullscreen(false); setQuantFullscreen(false);
+        setHeatmapFullscreen(false); setQuantFullscreen(false); setGGFullscreen(false);
         if (useAppStore.getState().replay.selectingCutPoint) exitReplay();
         return;
       }
@@ -292,7 +300,7 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
     selectedDrawingId, setSearchModalOpen, setPineImportModalOpen, setEditingInputsScriptId,
-    setChartSettingsModalOpen, setCompareModalOpen, setHeatmapFullscreen, setQuantFullscreen, setActiveTool,
+    setChartSettingsModalOpen, setCompareModalOpen, setHeatmapFullscreen, setQuantFullscreen, setGGFullscreen, setActiveTool,
     deleteDrawing, undoDrawing, redoDrawing, exitReplay,
   ]);
 
@@ -339,6 +347,7 @@ export default function App() {
         {compareModalOpen && <CompareSymbolModal />}
         {heatmapFullscreen && <MarketHeatmapView mode="fullscreen" />}
         {quantFullscreen && <QuantConsoleView />}
+        {ggFullscreen && <GGScreenerView />}
       </Suspense>
     </div>
   );

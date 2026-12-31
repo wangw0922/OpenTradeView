@@ -109,7 +109,7 @@ export function ChartContainer({ paneId }: { paneId: string }) {
   const {
     activePaneId, splitMode, syncOptions, timezone, theme, colorScheme, showSessionHighlight, activeTool, magnetMode, stayInDrawingMode,
     allDrawingsLocked, allDrawingsVisible, visibilityLayers, selectedDrawingId, showEventMarkers, eventsBySymbol, replay, mountedScripts,
-    chartSettings, compareSymbols, paperSnapshot, screenshotRequest, chartFocusRangeRequest, focusedTrade, heatmapFullscreen, quantFullscreen, removeCompareSymbol, placePaperOrder, closePaperPosition, showToast,
+    chartSettings, compareSymbols, paperSnapshot, screenshotRequest, chartFocusRangeRequest, focusedTrade, heatmapFullscreen, quantFullscreen, ggFullscreen, removeCompareSymbol, placePaperOrder, closePaperPosition, showToast,
     toggleMountedScriptVisible, unmountScript, setEditingInputsScriptId, importPineFromFile, setActivePane, setActiveTool, setSelectedDrawingId,
     addDrawing, updateDrawing, enterReplayAtIndex, exitReplay, loadOlderPaneBars, toggleIndicator, removeIndicator, setIndicatorModalOpen,
   } = useAppStore(useShallow((s) => ({
@@ -117,7 +117,7 @@ export function ChartContainer({ paneId }: { paneId: string }) {
     showSessionHighlight: s.showSessionHighlight, activeTool: s.activeTool, magnetMode: s.magnetMode, stayInDrawingMode: s.stayInDrawingMode,
     allDrawingsLocked: s.allDrawingsLocked, allDrawingsVisible: s.allDrawingsVisible, visibilityLayers: s.visibilityLayers, selectedDrawingId: s.selectedDrawingId,
     showEventMarkers: s.showEventMarkers, eventsBySymbol: s.eventsBySymbol, replay: s.replay, mountedScripts: s.mountedScripts, chartSettings: s.chartSettings,
-    compareSymbols: s.compareSymbols, paperSnapshot: s.paperSnapshot, screenshotRequest: s.screenshotRequest, chartFocusRangeRequest: s.chartFocusRangeRequest, focusedTrade: s.focusedTrade, heatmapFullscreen: s.heatmapFullscreen, quantFullscreen: s.quantFullscreen,
+    compareSymbols: s.compareSymbols, paperSnapshot: s.paperSnapshot, screenshotRequest: s.screenshotRequest, chartFocusRangeRequest: s.chartFocusRangeRequest, focusedTrade: s.focusedTrade, heatmapFullscreen: s.heatmapFullscreen, quantFullscreen: s.quantFullscreen, ggFullscreen: s.ggFullscreen,
     removeCompareSymbol: s.removeCompareSymbol,
     placePaperOrder: s.placePaperOrder, closePaperPosition: s.closePaperPosition, showToast: s.showToast, toggleMountedScriptVisible: s.toggleMountedScriptVisible,
     unmountScript: s.unmountScript, setEditingInputsScriptId: s.setEditingInputsScriptId, importPineFromFile: s.importPineFromFile, setActivePane: s.setActivePane,
@@ -281,14 +281,14 @@ export function ChartContainer({ paneId }: { paneId: string }) {
   }, [theme, timezone, interval, chartSettings]);
 
   useEffect(() => {
-    if (!isPaneActive || !chartSettings.showBarCountdown || tabHidden || heatmapFullscreen || quantFullscreen) {
+    if (!isPaneActive || !chartSettings.showBarCountdown || tabHidden || heatmapFullscreen || quantFullscreen || ggFullscreen) {
       if (!chartSettings.showBarCountdown || !isPaneActive) setCountdownText(null);
       return;
     }
     const tick = () => setCountdownText(computeBarCountdown(interval, Date.now()));
     tick(); const timer = window.setInterval(tick, 1000);
     return () => window.clearInterval(timer);
-  }, [isPaneActive, interval, chartSettings.showBarCountdown, tabHidden, heatmapFullscreen, quantFullscreen]);
+  }, [isPaneActive, interval, chartSettings.showBarCountdown, tabHidden, heatmapFullscreen, quantFullscreen, ggFullscreen]);
 
   useEffect(() => {
     if (!isPaneActive || !screenshotRequest || screenshotRequest.id === lastScreenshotIdRef.current) return;
@@ -573,6 +573,9 @@ export function ChartContainer({ paneId }: { paneId: string }) {
     if (isPrepended && prependedCount > 0 && prevLogicalRange) chart.timeScale().setVisibleLogicalRange({ from: prevLogicalRange.from + prependedCount, to: prevLogicalRange.to + prependedCount });
     else if (isSameSeriesRebuild && prevLogicalRange) chart.timeScale().setVisibleLogicalRange(prevLogicalRange);
     else setHoverBar(bars[bars.length - 1] ?? null);
+    if (!isSameSeriesRebuild && bars.length > 0 && bars.length < 300 && liveStateRef.current.hasMoreHistory && !liveStateRef.current.isReplayPane && !liveStateRef.current.loadingOlderBars) {
+      void loadOlderPaneBars(paneId);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [displayBars, bars, chartStyle, indicators, upColor, downColor, splitMode, isPaneActive, activeMountedScripts, visibilityLayers, compareSymbols, barColorMap]);
 
