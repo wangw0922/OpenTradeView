@@ -291,6 +291,16 @@ export const api = {
   pauseQuantBot: (botId: string) => jsonReq<QuantBot>(`/api/quant/bots/${enc(botId)}/pause`, "POST", {}),
   closeQuantBotAll: (botId: string) => jsonReq<QuantBot>(`/api/quant/bots/${enc(botId)}/close-all`, "POST", {}),
   emergencyStopQuant: () => jsonReq<{ stopped_count: number; errors: string[] }>("/api/quant/emergency-stop", "POST", {}),
+
+  getGGPool: (refresh = false) => request<string[]>(`/api/gg/pool${refresh ? "?refresh=1" : ""}`),
+  getGGBars: (symbol: string, refresh = false) =>
+    request<{ data: Array<{ t: string; o: number; h: number; l: number; c: number; v: number; a: number }> }>(
+      `/api/gg/bars?symbol=${enc(symbol)}${refresh ? "&refresh=1" : ""}`
+    ),
+  getGGQuotes: (symbols: string[]) =>
+    jsonReq<{
+      quotes: Record<string, { price: number; session: string; trade_date: string; updated_at: string; is_extended: boolean }>;
+    }>("/api/gg/quotes", "POST", { symbols }),
 };
 
 export function createQuoteSocket(

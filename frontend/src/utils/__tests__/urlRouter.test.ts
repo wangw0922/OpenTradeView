@@ -20,6 +20,12 @@ describe("History API 网页路由工具 (urlRouter)", () => {
       hasExplicitRoute: true,
       view: "quant",
     });
+    expect(parseUrlToRoute("/gg", "")).toEqual({
+      hasExplicitRoute: true,
+      view: "gg",
+    });
+    expect(buildRouteUrl({ view: "gg", symbol: "AAPL", interval: "5m", sessionMode: "eth", overview: false, splitMode: "1" })).toBe("/gg");
+    expect(buildDocumentTitle({ view: "gg", symbol: "AAPL", interval: "5m", sessionMode: "eth", overview: false, splitMode: "1" })).toBe("GG 选股 · OpenTradeView");
 
     expect(parseUrlToRoute("/chart/NVDA", "?tf=15m&session=rth&overview=1&split=4")).toEqual({
       hasExplicitRoute: true,

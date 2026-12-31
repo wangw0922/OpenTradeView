@@ -1,7 +1,7 @@
 import type { Interval, Quote, SessionMode, SplitMode } from "../types/market";
 import { formatPrice } from "./time";
 
-export type AppViewMode = "chart" | "heatmap" | "quant";
+export type AppViewMode = "chart" | "heatmap" | "quant" | "gg";
 
 export interface AppRouteState {
   view: AppViewMode;
@@ -66,6 +66,13 @@ export function parseUrlToRoute(pathname: string, search: string): ParsedAppRout
     };
   }
 
+  if (cleanPath === "/gg") {
+    return {
+      hasExplicitRoute: true,
+      view: "gg",
+    };
+  }
+
   if (cleanPath.startsWith("/chart/")) {
     const rawSym = cleanPath.slice("/chart/".length);
     let decoded = rawSym;
@@ -123,6 +130,9 @@ export function buildRouteUrl(state: AppRouteState): string {
   if (state.view === "quant") {
     return "/quant";
   }
+  if (state.view === "gg") {
+    return "/gg";
+  }
   const cleanSym = (state.symbol || "AAPL").trim().toUpperCase() || "AAPL";
   const params = new URLSearchParams();
   params.set("tf", state.interval);
@@ -138,6 +148,7 @@ export function buildRouteUrl(state: AppRouteState): string {
 export function buildDocumentTitle(state: AppRouteState, quote?: Quote | null): string {
   if (state.view === "heatmap") return "大盘云图 · OpenTradeView";
   if (state.view === "quant") return "量化控制台 · OpenTradeView";
+  if (state.view === "gg") return "GG 选股 · OpenTradeView";
   const cleanSym = (state.symbol || "AAPL").trim().toUpperCase() || "AAPL";
   if (quote && quote.symbol.toUpperCase() === cleanSym && quote.price !== null && Number.isFinite(quote.price)) {
     const pct = quote.change_percent ?? 0;
