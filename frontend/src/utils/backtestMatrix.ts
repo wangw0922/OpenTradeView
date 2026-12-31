@@ -14,6 +14,78 @@ export const MATRIX_INTERVAL_OPTIONS: Array<{ id: Interval; label: string }> = [
 ];
 
 export const DEFAULT_MATRIX_INTERVALS: Interval[] = ["1h", "2h", "4h", "1d"];
+export const BACKTEST_LAB_PREFS_KEY = "openview_backtest_lab_prefs";
+
+const VALID_MATRIX_INTERVALS = new Set<Interval>(MATRIX_INTERVAL_OPTIONS.map((o) => o.id));
+
+export interface BacktestLabPrefs {
+  engine?: "python" | "pine";
+  labMode?: "matrix" | "single";
+  matrixIntervals?: Interval[];
+  matrixScriptIdsByEngine?: Partial<Record<"python" | "pine", string[]>>;
+  singleScriptIdByEngine?: Partial<Record<"python" | "pine", string>>;
+}
+
+export function loadBacktestLabPrefs(): BacktestLabPrefs {
+  try {
+    const raw = window.localStorage.getItem(BACKTEST_LAB_PREFS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object") return {};
+    const out: BacktestLabPrefs = {};
+    if (parsed.engine === "python" || parsed.engine === "pine") out.engine = parsed.engine;
+    if (parsed.labMode === "matrix" || parsed.labMode === "single") out.labMode = parsed.labMode;
+    if (Array.isArray(parsed.matrixIntervals)) {
+      const ivs = parsed.matrixIntervals.filter(
+        (x): x is Interval => typeof x === "string" && VALID_MATRIX_INTERVALS.has(x as Interval)
+      );
+      if (ivs.length > 0) out.matrixIntervals = ivs;
+    }
+    if (parsed.matrixScriptIdsByEngine && typeof parsed.matrixScriptIdsByEngine === "object") {
+      const m = parsed.matrixScriptIdsByEngine as Record<string, unknown>;
+      const next: Partial<Record<"python" | "pine", string[]>> = {};
+      if (Array.isArray(m.pine)) next.pine = m.pine.filter((x): x is string => typeof x === "string");
+      if (Array.isArray(m.python)) next.python = m.python.filter((x): x is string => typeof x === "string");
+      if (next.pine !== undefined || next.python !== undefined) out.matrixScriptIdsByEngine = next;
+    }
+    if (parsed.singleScriptIdByEngine && typeof parsed.singleScriptIdByEngine === "object") {
+      const m = parsed.singleScriptIdByEngine as Record<string, unknown>;
+      const next: Partial<Record<"python" | "pine", string>> = {};
+      if (typeof m.pine === "string" && m.pine) next.pine = m.pine;
+      if (typeof m.python === "string" && m.python) next.python = m.python;
+      if (next.pine !== undefined || next.python !== undefined) out.singleScriptIdByEngine = next;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function saveBacktestLabPrefs(prefs: BacktestLabPrefs): void {
+  try {
+    window.localStorage.setItem(BACKTEST_LAB_PREFS_KEY, JSON.stringify(prefs));
+  } catch {
+    // 忽略隐私模式或存储配额异常
+  }
+}
+
+/**
+ * 解析恢复的策略 ID 列表：
+ * - savedIds === undefined：首次使用，返回 fallbackIds
+ * - savedIds.length === 0：尊重用户主动「清空」，返回 []
+ * - 其他：过滤出仍存在的脚本；若全被删除（交集为空），回退到 fallbackIds
+ */
+export function resolveSavedScriptIds(
+  availableIds: string[],
+  savedIds: string[] | undefined,
+  fallbackIds: string[]
+): string[] {
+  if (savedIds === undefined) return fallbackIds;
+  if (savedIds.length === 0) return [];
+  const avail = new Set(availableIds);
+  const kept = savedIds.filter((id) => avail.has(id));
+  return kept.length > 0 ? kept : fallbackIds;
+}
 
 export type MatrixSortKey =
   | "total_return_pct"

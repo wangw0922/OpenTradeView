@@ -10,8 +10,12 @@ import {
   getMatrixCellKey,
   getMatrixIntervalLabel,
   isBacktestablePineScript,
+  loadBacktestLabPrefs,
   MATRIX_INTERVAL_OPTIONS,
+  resolveSavedScriptIds,
+  saveBacktestLabPrefs,
   sortMatrixResults,
+  type BacktestLabPrefs,
   type MatrixCellResult,
   type MatrixSortKey,
 } from "../utils/backtestMatrix";
@@ -64,8 +68,10 @@ export function BacktestLabPanel() {
   );
   const scriptOverlay = mountedScripts.find((m) => m.id === "backtest-overlay") ?? null;
 
-  const [engine, setEngine] = useState<"python" | "pine">("pine");
-  const [labMode, setLabMode] = useState<"matrix" | "single">("matrix");
+  const prefsRef = useRef<BacktestLabPrefs>(loadBacktestLabPrefs());
+
+  const [engine, setEngine] = useState<"python" | "pine">(() => prefsRef.current.engine ?? "pine");
+  const [labMode, setLabMode] = useState<"matrix" | "single">(() => prefsRef.current.labMode ?? "matrix");
   const [reportView, setReportView] = useState<"matrix" | "detail">("matrix");
   const [selectedScriptId, setSelectedScriptId] = useState("");
   const [code, setCode] = useState("");
@@ -77,7 +83,9 @@ export function BacktestLabPanel() {
   const [selectedTradeIdx, setSelectedTradeIdx] = useState<number | null>(null);
   const [mobileSection, setMobileSection] = useState<"config" | "report" | "history">("config");
 
-  const [matrixIntervals, setMatrixIntervals] = useState<Interval[]>(DEFAULT_MATRIX_INTERVALS);
+  const [matrixIntervals, setMatrixIntervals] = useState<Interval[]>(
+    () => prefsRef.current.matrixIntervals ?? DEFAULT_MATRIX_INTERVALS
+  );
   const [matrixScriptIds, setMatrixScriptIds] = useState<string[]>([]);
   const [matrixResults, setMatrixResults] = useState<MatrixCellResult[]>([]);
   const [matrixSymbol, setMatrixSymbol] = useState<string>("");
@@ -85,7 +93,23 @@ export function BacktestLabPanel() {
   const [matrixProgress, setMatrixProgress] = useState<{ done: number; total: number; label: string } | null>(null);
   const [selectedMatrixKey, setSelectedMatrixKey] = useState<string | null>(null);
   const batchCancelRef = useRef(false);
-  const matrixInitEngineRef = useRef<Record<string, boolean>>({});
+  const lastLoadedEngineRef = useRef<"python" | "pine" | null>(null);
+
+  const persistPrefs = (patch: Partial<BacktestLabPrefs>) => {
+    const next: BacktestLabPrefs = { ...prefsRef.current, ...patch };
+    prefsRef.current = next;
+    saveBacktestLabPrefs(next);
+  };
+
+  const updateMatrixScriptIds = (nextIds: string[], targetEngine: "python" | "pine" = engine) => {
+    setMatrixScriptIds(nextIds);
+    persistPrefs({
+      matrixScriptIdsByEngine: {
+        ...prefsRef.current.matrixScriptIdsByEngine,
+        [targetEngine]: nextIds,
+      },
+    });
+  };
 
   const filteredScripts = useMemo(() => scripts.filter((s) => s.engine === engine), [scripts, engine]);
 
@@ -95,18 +119,26 @@ export function BacktestLabPanel() {
   }, [scripts.length, backtestRuns.length, loadScripts, loadBacktestRuns]);
 
   useEffect(() => {
-    if (filteredScripts.length && !filteredScripts.some((s) => s.id === selectedScriptId)) {
-      setSelectedScriptId(filteredScripts[0].id);
-      setCode(filteredScripts[0].code);
+    if (!filteredScripts.length) return;
+    if (!filteredScripts.some((s) => s.id === selectedScriptId)) {
+      const savedSingleId = prefsRef.current.singleScriptIdByEngine?.[engine];
+      const matched = savedSingleId ? filteredScripts.find((s) => s.id === savedSingleId) : undefined;
+      const pick = matched ?? filteredScripts[0];
+      setSelectedScriptId(pick.id);
+      setCode(pick.code);
     }
-    if (filteredScripts.length && !matrixInitEngineRef.current[engine]) {
-      matrixInitEngineRef.current[engine] = true;
-      if (engine === "pine") {
-        const rec = filteredScripts.filter((s) => isBacktestablePineScript(s.code)).map((s) => s.id);
-        setMatrixScriptIds(rec.length > 0 ? rec : filteredScripts.map((s) => s.id));
-      } else {
-        setMatrixScriptIds(filteredScripts.map((s) => s.id));
-      }
+    if (lastLoadedEngineRef.current !== engine) {
+      lastLoadedEngineRef.current = engine;
+      const availIds = filteredScripts.map((s) => s.id);
+      const fallbackIds =
+        engine === "pine"
+          ? (() => {
+              const rec = filteredScripts.filter((s) => isBacktestablePineScript(s.code)).map((s) => s.id);
+              return rec.length > 0 ? rec : availIds;
+            })()
+          : availIds;
+      const savedIds = prefsRef.current.matrixScriptIdsByEngine?.[engine];
+      setMatrixScriptIds(resolveSavedScriptIds(availIds, savedIds, fallbackIds));
     }
   }, [engine, filteredScripts, selectedScriptId]);
 
@@ -122,13 +154,19 @@ export function BacktestLabPanel() {
 
   const toggleMatrixInterval = (iv: Interval) => {
     setMatrixIntervals((prev) => {
-      if (prev.includes(iv)) return prev.length > 1 ? prev.filter((x) => x !== iv) : prev;
-      return MATRIX_INTERVAL_OPTIONS.map((o) => o.id).filter((id) => prev.includes(id) || id === iv);
+      const next = prev.includes(iv)
+        ? prev.length > 1 ? prev.filter((x) => x !== iv) : prev
+        : MATRIX_INTERVAL_OPTIONS.map((o) => o.id).filter((id) => prev.includes(id) || id === iv);
+      persistPrefs({ matrixIntervals: next });
+      return next;
     });
   };
 
   const toggleMatrixScript = (id: string) => {
-    setMatrixScriptIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+    const next = matrixScriptIds.includes(id)
+      ? matrixScriptIds.filter((x) => x !== id)
+      : [...matrixScriptIds, id];
+    updateMatrixScriptIds(next);
   };
 
   const handleSelectMatrixCell = (cell: MatrixCellResult, switchChartTf = true) => {
@@ -361,12 +399,12 @@ export function BacktestLabPanel() {
         <div className="p-2 border-b border-[var(--tv-border)] space-y-2 shrink-0">
           <div className="flex items-center gap-1 bg-[var(--tv-bg)] p-0.5 rounded border border-[var(--tv-border)]">
             {([["python", "Python (Backtesting.py)"], ["pine", "PineTS (浏览器)"]] as const).map(([k, lbl]) => (
-              <button key={k} onClick={() => setEngine(k)} className={`flex-1 py-1 rounded text-[11px] cursor-pointer ${engine === k ? "bg-[var(--tv-accent)] text-white font-medium" : "text-[var(--tv-text-muted)]"}`}>{lbl}</button>
+              <button key={k} onClick={() => { setEngine(k); persistPrefs({ engine: k }); }} className={`flex-1 py-1 rounded text-[11px] cursor-pointer ${engine === k ? "bg-[var(--tv-accent)] text-white font-medium" : "text-[var(--tv-text-muted)]"}`}>{lbl}</button>
             ))}
           </div>
           <div className="flex items-center gap-1 bg-[var(--tv-bg)] p-0.5 rounded border border-[var(--tv-border)]">
             {([["matrix", "多周期×多策略对比"], ["single", "单策略回测"]] as const).map(([k, lbl]) => (
-              <button key={k} onClick={() => { setLabMode(k); if (k === "matrix") setReportView("matrix"); }} className={`flex-1 py-1 rounded text-[11px] cursor-pointer ${labMode === k ? "bg-[#2962ff28] text-[var(--tv-accent)] font-semibold border border-[var(--tv-accent)]/40" : "text-[var(--tv-text-muted)]"}`}>{lbl}</button>
+              <button key={k} onClick={() => { setLabMode(k); persistPrefs({ labMode: k }); if (k === "matrix") setReportView("matrix"); }} className={`flex-1 py-1 rounded text-[11px] cursor-pointer ${labMode === k ? "bg-[#2962ff28] text-[var(--tv-accent)] font-semibold border border-[var(--tv-accent)]/40" : "text-[var(--tv-text-muted)]"}`}>{lbl}</button>
             ))}
           </div>
           <div className="grid grid-cols-3 gap-1.5 text-[11px]">
@@ -404,11 +442,11 @@ export function BacktestLabPanel() {
               <div className="flex items-center justify-between text-[10.5px] shrink-0">
                 <span className="text-[var(--tv-text-muted)]">选择策略（{filteredScripts.filter((s) => matrixScriptIds.includes(s.id)).length}/{filteredScripts.length}）</span>
                 <div className="flex items-center gap-1.5">
-                  <button type="button" onClick={() => setMatrixScriptIds(filteredScripts.map((s) => s.id))} className="text-[var(--tv-accent)] hover:underline cursor-pointer">全选</button>
+                  <button type="button" onClick={() => updateMatrixScriptIds(filteredScripts.map((s) => s.id))} className="text-[var(--tv-accent)] hover:underline cursor-pointer">全选</button>
                   {engine === "pine" && (
-                    <button type="button" onClick={() => setMatrixScriptIds(filteredScripts.filter((s) => isBacktestablePineScript(s.code)).map((s) => s.id))} className="text-[#f59e0b] hover:underline cursor-pointer">仅策略</button>
+                    <button type="button" onClick={() => updateMatrixScriptIds(filteredScripts.filter((s) => isBacktestablePineScript(s.code)).map((s) => s.id))} className="text-[#f59e0b] hover:underline cursor-pointer">仅策略</button>
                   )}
-                  <button type="button" onClick={() => setMatrixScriptIds([])} className="text-[var(--tv-text-muted)] hover:text-white cursor-pointer">清空</button>
+                  <button type="button" onClick={() => updateMatrixScriptIds([])} className="text-[var(--tv-text-muted)] hover:text-white cursor-pointer">清空</button>
                 </div>
               </div>
               <div className="flex-1 min-h-0 overflow-y-auto rounded border border-[var(--tv-border)] bg-[var(--tv-bg)] divide-y divide-[var(--tv-border)]/40">
@@ -456,7 +494,22 @@ export function BacktestLabPanel() {
         ) : (
           <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
             <div className="p-2 border-b border-[var(--tv-border)] space-y-2 shrink-0">
-              <select value={selectedScriptId} onChange={(e) => { setSelectedScriptId(e.target.value); const f = filteredScripts.find((s) => s.id === e.target.value); if (f) setCode(f.code); }} className="w-full px-2 py-1 rounded bg-[var(--tv-bg)] border border-[var(--tv-border)] text-[var(--tv-text)] outline-none">
+              <select
+                value={selectedScriptId}
+                onChange={(e) => {
+                  const id = e.target.value;
+                  setSelectedScriptId(id);
+                  persistPrefs({
+                    singleScriptIdByEngine: {
+                      ...prefsRef.current.singleScriptIdByEngine,
+                      [engine]: id,
+                    },
+                  });
+                  const f = filteredScripts.find((s) => s.id === id);
+                  if (f) setCode(f.code);
+                }}
+                className="w-full px-2 py-1 rounded bg-[var(--tv-bg)] border border-[var(--tv-border)] text-[var(--tv-text)] outline-none"
+              >
                 {filteredScripts.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
               </select>
               <button onClick={() => void handleRunBacktest()} disabled={running} className="w-full flex items-center justify-center gap-1.5 py-1.5 rounded bg-[var(--tv-accent)] text-white font-medium hover:opacity-90 disabled:opacity-50 cursor-pointer">

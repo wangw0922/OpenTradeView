@@ -1,7 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
+  BACKTEST_LAB_PREFS_KEY,
   findBestMatrixResult,
   isBacktestablePineScript,
+  loadBacktestLabPrefs,
+  resolveSavedScriptIds,
+  saveBacktestLabPrefs,
   sortMatrixResults,
   type MatrixCellResult,
 } from "../backtestMatrix";
@@ -74,5 +78,49 @@ describe("backtestMatrix", () => {
 
     expect(findBestMatrixResult(list)?.key).toBe("s2::1d");
     expect(findBestMatrixResult([mkCell("s1", "1h", "no_signal")])).toBeNull();
+  });
+
+  it("resolveSavedScriptIds 正确区分首次默认、显式清空与部分失效", () => {
+    const avail = ["a", "b", "c"];
+    const fallback = ["a", "c"];
+    expect(resolveSavedScriptIds(avail, undefined, fallback)).toEqual(["a", "c"]);
+    expect(resolveSavedScriptIds(avail, [], fallback)).toEqual([]);
+    expect(resolveSavedScriptIds(avail, ["b", "deleted"], fallback)).toEqual(["b"]);
+    expect(resolveSavedScriptIds(avail, ["x", "y"], fallback)).toEqual(["a", "c"]);
+  });
+
+  it("loadBacktestLabPrefs / saveBacktestLabPrefs 正常读写并安全兜底异常数据", () => {
+    const mem = new Map<string, string>();
+    const origWindow = (globalThis as { window?: unknown }).window;
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      value: {
+        localStorage: {
+          getItem: (k: string) => mem.get(k) ?? null,
+          setItem: (k: string, v: string) => { mem.set(k, v); },
+        },
+      },
+    });
+    try {
+      saveBacktestLabPrefs({
+        engine: "pine",
+        labMode: "matrix",
+        matrixIntervals: ["1h", "invalid" as "1h", "1d"],
+        matrixScriptIdsByEngine: { pine: ["s1", "s2"] },
+        singleScriptIdByEngine: { pine: "s2" },
+      });
+      expect(loadBacktestLabPrefs()).toEqual({
+        engine: "pine",
+        labMode: "matrix",
+        matrixIntervals: ["1h", "1d"],
+        matrixScriptIdsByEngine: { pine: ["s1", "s2"] },
+        singleScriptIdByEngine: { pine: "s2" },
+      });
+
+      mem.set(BACKTEST_LAB_PREFS_KEY, "{bad-json");
+      expect(loadBacktestLabPrefs()).toEqual({});
+    } finally {
+      Object.defineProperty(globalThis, "window", { configurable: true, value: origWindow });
+    }
   });
 });
