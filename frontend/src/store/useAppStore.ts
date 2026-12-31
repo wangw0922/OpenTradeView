@@ -88,7 +88,7 @@ interface AppState {
   bottomDrawerOpen: boolean; bottomTab: "pine" | "backtest" | "alerts" | "paper"; mobileSheet: "none" | "watchlist" | "market" | "fundamentals" | "objects" | "drawing";
   layoutToast: string | null; favoriteIntervals: Interval[]; chartSettings: ChartAppearanceSettings; compareSymbols: CompareSymbolSeries[];
   indicatorTemplates: IndicatorTemplateRecord[]; paperSnapshot: PaperAccountSnapshot | null; paperLoading: boolean;
-  screenshotRequest: { id: number; mode: "download" | "copy" } | null; authRequired: boolean; authenticated: boolean; authChecked: boolean;
+  screenshotRequest: { id: number; mode: "download" | "copy" } | null; chartFocusRangeRequest: { id: number; symbol?: string; interval?: Interval; startTs: number; endTs: number } | null; authRequired: boolean; authenticated: boolean; authChecked: boolean;
 
   setActivePane: (paneId: string) => void; setSplitMode: (mode: SplitMode) => void; setSyncOption: (key: keyof SyncOptions, value: boolean) => void;
   setRightPanelTab: (tab: RightPanelTab) => void; toggleRightPanelTab: (tab: RightPanelTab) => void; setRightDrawerOpen: (open: boolean) => void;
@@ -131,7 +131,7 @@ interface AppState {
   placePaperOrder: (payload: { symbol: string; side: "buy" | "sell"; order_type: "market" | "limit"; qty: number; limit_price?: number; stop_loss?: number; take_profit?: number; reference_price?: number }) => Promise<void>;
   cancelPaperOrder: (orderId: string) => Promise<void>; closePaperPosition: (symbol: string, referencePrice?: number) => Promise<void>;
   updatePaperPositionSlTp: (symbol: string, payload: { stop_loss?: number | null; take_profit?: number | null; clear_stop_loss?: boolean; clear_take_profit?: boolean }) => Promise<void>;
-  resetPaperAccount: (initialCash?: number) => Promise<void>; requestChartScreenshot: (mode: "download" | "copy") => void;
+  resetPaperAccount: (initialCash?: number) => Promise<void>; requestChartScreenshot: (mode: "download" | "copy") => void; focusChartTimeRange: (startTs: number, endTs: number, opts?: { symbol?: string; interval?: Interval }) => void;
   checkAuth: () => Promise<void>; login: (password: string) => Promise<boolean>; loadWatchlist: () => Promise<void>;
   addToWatchlist: (symbol: string, name?: string) => Promise<void>; removeFromWatchlist: (symbol: string) => Promise<void>;
   reorderWatchlist: (nextList: WatchlistItem[]) => Promise<void>; loadWatchlistGroups: () => Promise<void>;
@@ -244,7 +244,7 @@ export const useAppStore = create<AppState>((set, get) => {
     bottomDrawerOpen: false, bottomTab: "pine", mobileSheet: "none", layoutToast: null,
     favoriteIntervals: lsGetJson<Interval[]>(KEYS.favoriteIntervals, DEFAULT_FAVORITE_INTERVALS, (v) => Array.isArray(v) && v.length > 0),
     chartSettings: { ...DEFAULT_CHART_SETTINGS, ...lsGetJson<Partial<ChartAppearanceSettings>>(KEYS.chartSettings, {}) },
-    compareSymbols: [], indicatorTemplates: [], paperSnapshot: null, paperLoading: false, screenshotRequest: null,
+    compareSymbols: [], indicatorTemplates: [], paperSnapshot: null, paperLoading: false, screenshotRequest: null, chartFocusRangeRequest: null,
     authRequired: false, authenticated: true, authChecked: false,
 
     setActivePane: (paneId) => {
@@ -558,6 +558,12 @@ export const useAppStore = create<AppState>((set, get) => {
     updatePaperPositionSlTp: async (symbol, payload) => { set({ paperSnapshot: await api.updatePaperPosition(symbol, payload) }); get().showToast(`已更新 ${symbol} 止损止盈`); },
     resetPaperAccount: async (initialCash = 100000) => { set({ paperSnapshot: await api.resetPaperAccount(initialCash) }); get().showToast(`模拟盘已重置（初始 $${initialCash.toLocaleString()}）`); },
     requestChartScreenshot: (mode) => set({ screenshotRequest: { id: Date.now(), mode } }),
+    focusChartTimeRange: (startTs, endTs, opts) => {
+      const cur = getActivePane(get());
+      if (opts?.symbol && cur && cur.symbol !== opts.symbol) get().setSymbol(opts.symbol);
+      if (opts?.interval && cur && cur.interval !== opts.interval) get().setInterval(opts.interval);
+      set({ chartFocusRangeRequest: { id: Date.now() + Math.random(), symbol: opts?.symbol, interval: opts?.interval, startTs, endTs } });
+    },
 
     setMobileSheet: (sheet) => {
       if (sheet === "watchlist" || sheet === "fundamentals" || sheet === "objects") {

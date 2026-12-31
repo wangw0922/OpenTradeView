@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { api } from "../services/api";
 import { useActivePane, useAppStore } from "../store/useAppStore";
-import type { BacktestEquityPoint, BacktestRunRecord, ScriptTradeMarker } from "../types/market";
+import type { BacktestEquityPoint, BacktestRunRecord, Interval, ScriptTradeMarker } from "../types/market";
 import { runPineScript } from "../utils/pineRunner";
 import { simulateIndicatorSignalBacktest } from "../utils/pineSignalBacktest";
 import { formatPrice, formatUnixTime } from "../utils/time";
@@ -30,13 +30,13 @@ export function BacktestLabPanel() {
   const pane = useActivePane();
   const {
     scripts, timezone, mountedScripts, backtestRuns, lastBacktestRun,
-    loadScripts, loadBacktestRuns, setLastBacktestRun, deleteBacktestRun, setScriptOverlay, toggleScriptOverlayVisible,
+    loadScripts, loadBacktestRuns, setLastBacktestRun, deleteBacktestRun, setScriptOverlay, toggleScriptOverlayVisible, focusChartTimeRange,
   } = useAppStore(
     useShallow((s) => ({
       scripts: s.scripts, timezone: s.timezone, mountedScripts: s.mountedScripts, backtestRuns: s.backtestRuns,
       lastBacktestRun: s.lastBacktestRun, loadScripts: s.loadScripts, loadBacktestRuns: s.loadBacktestRuns,
       setLastBacktestRun: s.setLastBacktestRun, deleteBacktestRun: s.deleteBacktestRun,
-      setScriptOverlay: s.setScriptOverlay, toggleScriptOverlayVisible: s.toggleScriptOverlayVisible,
+      setScriptOverlay: s.setScriptOverlay, toggleScriptOverlayVisible: s.toggleScriptOverlayVisible, focusChartTimeRange: s.focusChartTimeRange,
     }))
   );
   const scriptOverlay = mountedScripts.find((m) => m.id === "backtest-overlay") ?? null;
@@ -49,6 +49,7 @@ export function BacktestLabPanel() {
   const [slippageBps, setSlippageBps] = useState("2");
   const [running, setRunning] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [selectedTradeIdx, setSelectedTradeIdx] = useState<number | null>(null);
   const [mobileSection, setMobileSection] = useState<"config" | "report" | "history">("config");
 
   const filteredScripts = scripts.filter((s) => s.engine === engine);
@@ -187,7 +188,15 @@ export function BacktestLabPanel() {
                 </thead>
                 <tbody>
                   {activeRun.trades.map((tr, idx) => (
-                    <tr key={idx} className="border-t border-[var(--tv-border)]/40">
+                    <tr
+                      key={idx}
+                      onClick={() => {
+                        setSelectedTradeIdx(idx);
+                        focusChartTimeRange(tr.entry_time, tr.exit_time, { symbol: activeRun.symbol, interval: activeRun.interval as Interval });
+                      }}
+                      title="点击跳转到 K 线图该笔交易的开平仓区间"
+                      className={`border-t border-[var(--tv-border)]/40 cursor-pointer transition-colors ${selectedTradeIdx === idx ? "bg-[#2962ff24]" : "hover:bg-[var(--tv-panel-hover)]"}`}
+                    >
                       <td className={`px-2 py-1 ${tr.side === "long" ? "text-[#26a69a]" : "text-[#ef5350]"}`}>{tr.side === "long" ? "做多" : "做空"}</td>
                       <td className="px-2 py-1 whitespace-nowrap">{formatUnixTime(tr.entry_time, timezone, true, true)}</td>
                       <td className="px-2 py-1">{formatPrice(tr.entry_price)}</td>
@@ -207,7 +216,7 @@ export function BacktestLabPanel() {
         <div className="px-2.5 py-1.5 border-b border-[var(--tv-border)] font-semibold text-[11px]">历史记录</div>
         <div className="flex-1 overflow-y-auto p-1 space-y-1">
           {!backtestRuns.length ? <div className="text-[11px] text-[var(--tv-text-muted)] p-2">暂无回测历史</div> : backtestRuns.map((r) => (
-            <div key={r.id} onClick={() => { setLastBacktestRun(r); applyRunToChart(r, []); setMobileSection("report"); }} className={`group p-1.5 rounded cursor-pointer border ${activeRun?.id === r.id ? "border-[var(--tv-accent)] bg-[#2962ff18]" : "border-transparent hover:bg-[var(--tv-panel-hover)]"}`}>
+            <div key={r.id} onClick={() => { setSelectedTradeIdx(null); setLastBacktestRun(r); applyRunToChart(r, []); setMobileSection("report"); }} className={`group p-1.5 rounded cursor-pointer border ${activeRun?.id === r.id ? "border-[var(--tv-accent)] bg-[#2962ff18]" : "border-transparent hover:bg-[var(--tv-panel-hover)]"}`}>
               <div className="flex items-center justify-between">
                 <span className="font-semibold text-[11px]">{r.symbol} · {r.interval}</span>
                 {!r.id.startsWith("pine-") && <button onClick={(e) => { e.stopPropagation(); void deleteBacktestRun(r.id); }} className="opacity-100 lg:opacity-0 lg:group-hover:opacity-100 p-0.5 hover:text-[#ef5350] cursor-pointer"><Trash2 className="w-3 h-3" /></button>}

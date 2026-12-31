@@ -16,6 +16,7 @@ import { IncrementalIndicatorSession, calcATR, calcBollinger, calcEMA, calcKDJ, 
 import { sliceReplayBars } from "../utils/replayEngine";
 import { useTabHidden } from "../utils/tabVisibility";
 import { computeBarCountdown, formatAxisTickMark, formatBarVolume, formatPrice, formatUnixTime, isVolumeUnavailable } from "../utils/time";
+import { computeTradeFocusLogicalRange } from "./chartFocusRange";
 import { ChartStylePrimitive } from "./ChartStylePrimitive";
 import { chartSyncBus } from "./chartSyncBus";
 import { DrawingPrimitive } from "./DrawingPrimitive";
@@ -93,7 +94,7 @@ export function ChartContainer({ paneId }: { paneId: string }) {
   const draggingRef = useRef<{ id: string; pointerId: number; anchorIndex: number | null; startPoint: DrawingPoint; origPoints: DrawingPoint[] } | null>(null);
   const freehandRef = useRef<{ pointerId: number; tool: "brush" | "highlighter"; points: DrawingPoint[]; lastX: number; lastY: number } | null>(null);
   const zoomBoxRef = useRef<{ pointerId: number; startPt: DrawingPoint; curPt: DrawingPoint } | null>(null);
-  const paperPriceLinesRef = useRef<IPriceLine[]>([]), lastScreenshotIdRef = useRef(0), seriesStructKeyRef = useRef("");
+  const paperPriceLinesRef = useRef<IPriceLine[]>([]), lastScreenshotIdRef = useRef(0), lastFocusRangeIdRef = useRef(0), seriesStructKeyRef = useRef("");
   const lastBarCountRef = useRef(0), lastBarTsRef = useRef<number | null>(null), prevHistoryKeyRef = useRef(""), prevFirstTsRef = useRef<number | null>(null), prevTotalCountRef = useRef(0), olderLoadAtRef = useRef(0);
   const indSessionRef = useRef<IncrementalIndicatorSession | null>(null), tailUpdatersRef = useRef<Array<(snap: TailIndicatorSnapshot, lastBar: Bar, currentBars: Bar[]) => void>>([]);
   const tailSnapRef = useRef<TailIndicatorSnapshot | null>(null);
@@ -106,7 +107,7 @@ export function ChartContainer({ paneId }: { paneId: string }) {
   const {
     activePaneId, splitMode, syncOptions, timezone, theme, colorScheme, showSessionHighlight, activeTool, magnetMode, stayInDrawingMode,
     allDrawingsLocked, allDrawingsVisible, visibilityLayers, selectedDrawingId, showEventMarkers, eventsBySymbol, replay, mountedScripts,
-    chartSettings, compareSymbols, paperSnapshot, screenshotRequest, heatmapFullscreen, quantFullscreen, removeCompareSymbol, placePaperOrder, closePaperPosition, showToast,
+    chartSettings, compareSymbols, paperSnapshot, screenshotRequest, chartFocusRangeRequest, heatmapFullscreen, quantFullscreen, removeCompareSymbol, placePaperOrder, closePaperPosition, showToast,
     toggleMountedScriptVisible, unmountScript, setEditingInputsScriptId, importPineFromFile, setActivePane, setActiveTool, setSelectedDrawingId,
     addDrawing, updateDrawing, enterReplayAtIndex, exitReplay, loadOlderPaneBars, toggleIndicator, removeIndicator, setIndicatorModalOpen,
   } = useAppStore(useShallow((s) => ({
@@ -114,7 +115,7 @@ export function ChartContainer({ paneId }: { paneId: string }) {
     showSessionHighlight: s.showSessionHighlight, activeTool: s.activeTool, magnetMode: s.magnetMode, stayInDrawingMode: s.stayInDrawingMode,
     allDrawingsLocked: s.allDrawingsLocked, allDrawingsVisible: s.allDrawingsVisible, visibilityLayers: s.visibilityLayers, selectedDrawingId: s.selectedDrawingId,
     showEventMarkers: s.showEventMarkers, eventsBySymbol: s.eventsBySymbol, replay: s.replay, mountedScripts: s.mountedScripts, chartSettings: s.chartSettings,
-    compareSymbols: s.compareSymbols, paperSnapshot: s.paperSnapshot, screenshotRequest: s.screenshotRequest, heatmapFullscreen: s.heatmapFullscreen, quantFullscreen: s.quantFullscreen,
+    compareSymbols: s.compareSymbols, paperSnapshot: s.paperSnapshot, screenshotRequest: s.screenshotRequest, chartFocusRangeRequest: s.chartFocusRangeRequest, heatmapFullscreen: s.heatmapFullscreen, quantFullscreen: s.quantFullscreen,
     removeCompareSymbol: s.removeCompareSymbol,
     placePaperOrder: s.placePaperOrder, closePaperPosition: s.closePaperPosition, showToast: s.showToast, toggleMountedScriptVisible: s.toggleMountedScriptVisible,
     unmountScript: s.unmountScript, setEditingInputsScriptId: s.setEditingInputsScriptId, importPineFromFile: s.importPineFromFile, setActivePane: s.setActivePane,
@@ -311,6 +312,20 @@ export function ChartContainer({ paneId }: { paneId: string }) {
       } else { downloadPng(out, fname); showToast("已导出高清 PNG 截图"); }
     } catch { showToast("图表截图导出失败"); }
   }, [isPaneActive, screenshotRequest, symbol, interval, bars, theme, showToast]);
+
+  useEffect(() => {
+    if (!isPaneActive || !chartFocusRangeRequest || chartFocusRangeRequest.id === lastFocusRangeIdRef.current || bars.length === 0) return;
+    if (chartFocusRangeRequest.symbol && chartFocusRangeRequest.symbol !== symbol) return;
+    if (chartFocusRangeRequest.interval && chartFocusRangeRequest.interval !== interval) return;
+    const chart = chartRef.current; if (!chart) return;
+    const range = computeTradeFocusLogicalRange(bars, chartFocusRangeRequest.startTs, chartFocusRangeRequest.endTs);
+    if (!range) return;
+    lastFocusRangeIdRef.current = chartFocusRangeRequest.id;
+    try {
+      chart.timeScale().setVisibleLogicalRange(range);
+      chart.priceScale("right").applyOptions({ autoScale: true });
+    } catch { /* ignore */ }
+  }, [isPaneActive, chartFocusRangeRequest, symbol, interval, bars]);
 
   useEffect(() => {
     const chart = chartRef.current; if (!chart) return;
