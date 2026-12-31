@@ -29,14 +29,14 @@ function EquitySvgChart({ points, initialCash }: { points: BacktestEquityPoint[]
 export function BacktestLabPanel() {
   const pane = useActivePane();
   const {
-    scripts, timezone, mountedScripts, backtestRuns, lastBacktestRun,
-    loadScripts, loadBacktestRuns, setLastBacktestRun, deleteBacktestRun, setScriptOverlay, toggleScriptOverlayVisible, focusChartTimeRange,
+    scripts, timezone, mountedScripts, backtestRuns, lastBacktestRun, focusedTrade,
+    loadScripts, loadBacktestRuns, setLastBacktestRun, deleteBacktestRun, setScriptOverlay, toggleScriptOverlayVisible, focusChartTimeRange, clearFocusedTrade,
   } = useAppStore(
     useShallow((s) => ({
       scripts: s.scripts, timezone: s.timezone, mountedScripts: s.mountedScripts, backtestRuns: s.backtestRuns,
-      lastBacktestRun: s.lastBacktestRun, loadScripts: s.loadScripts, loadBacktestRuns: s.loadBacktestRuns,
+      lastBacktestRun: s.lastBacktestRun, focusedTrade: s.focusedTrade, loadScripts: s.loadScripts, loadBacktestRuns: s.loadBacktestRuns,
       setLastBacktestRun: s.setLastBacktestRun, deleteBacktestRun: s.deleteBacktestRun,
-      setScriptOverlay: s.setScriptOverlay, toggleScriptOverlayVisible: s.toggleScriptOverlayVisible, focusChartTimeRange: s.focusChartTimeRange,
+      setScriptOverlay: s.setScriptOverlay, toggleScriptOverlayVisible: s.toggleScriptOverlayVisible, focusChartTimeRange: s.focusChartTimeRange, clearFocusedTrade: s.clearFocusedTrade,
     }))
   );
   const scriptOverlay = mountedScripts.find((m) => m.id === "backtest-overlay") ?? null;
@@ -162,6 +162,14 @@ export function BacktestLabPanel() {
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="font-semibold">{activeRun.symbol} · {activeRun.interval} 回测报告</div>
               <div className="flex items-center gap-1.5">
+                {focusedTrade && (
+                  <button
+                    onClick={() => { clearFocusedTrade(); setSelectedTradeIdx(null); }}
+                    className="px-2 py-0.5 rounded border border-[var(--tv-border)] hover:bg-[var(--tv-panel-hover)] text-[var(--tv-text-muted)] hover:text-[var(--tv-text)] cursor-pointer text-[11px]"
+                  >
+                    清除标记
+                  </button>
+                )}
                 {scriptOverlay && (
                   <button onClick={toggleScriptOverlayVisible} className="flex items-center gap-1 px-2 py-0.5 rounded border border-[var(--tv-border)] hover:bg-[var(--tv-panel-hover)] cursor-pointer text-[11px]">
                     {scriptOverlay.visible ? <Eye className="w-3 h-3 text-[#26a69a]" /> : <EyeOff className="w-3 h-3" />}<span>主图买卖点</span>
@@ -192,7 +200,21 @@ export function BacktestLabPanel() {
                       key={idx}
                       onClick={() => {
                         setSelectedTradeIdx(idx);
-                        focusChartTimeRange(tr.entry_time, tr.exit_time, { symbol: activeRun.symbol, interval: activeRun.interval as Interval });
+                        focusChartTimeRange(tr.entry_time, tr.exit_time, {
+                          symbol: activeRun.symbol,
+                          interval: activeRun.interval as Interval,
+                          trade: {
+                            symbol: activeRun.symbol,
+                            interval: activeRun.interval as Interval,
+                            side: tr.side,
+                            entryTime: tr.entry_time,
+                            exitTime: tr.exit_time,
+                            entryPrice: tr.entry_price,
+                            exitPrice: tr.exit_price,
+                            pnl: tr.pnl,
+                            returnPct: tr.return_pct,
+                          },
+                        });
                       }}
                       title="点击跳转到 K 线图该笔交易的开平仓区间"
                       className={`border-t border-[var(--tv-border)]/40 cursor-pointer transition-colors ${selectedTradeIdx === idx ? "bg-[#2962ff24]" : "hover:bg-[var(--tv-panel-hover)]"}`}

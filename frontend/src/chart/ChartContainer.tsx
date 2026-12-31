@@ -23,6 +23,7 @@ import { DrawingPrimitive } from "./DrawingPrimitive";
 import { PineDrawingPrimitive } from "./PineDrawingPrimitive";
 import { toPineSeriesPoints } from "./pineSeriesPoints";
 import { SessionHighlightPrimitive } from "./SessionHighlightPrimitive";
+import { TradeHighlightPrimitive } from "./TradeHighlightPrimitive";
 
 const INCREMENTAL_STYLES = new Set<ChartStyle>(["candles", "hollow", "bars", "line", "line_markers", "step_line", "area", "baseline", "columns", "high_low"]);
 const CORE_INDICATOR_KINDS = new Set(["MA", "EMA", "BOLL", "VWAP", "VOL", "MACD", "RSI", "KDJ", "ATR"]);
@@ -89,6 +90,7 @@ export function ChartContainer({ paneId }: { paneId: string }) {
   const extraSeriesRef = useRef<Array<ISeriesApi<SeriesType, Time>>>([]);
   const sessionPrimRef = useRef(new SessionHighlightPrimitive()), stylePrimRef = useRef(new ChartStylePrimitive());
   const drawingPrimRef = useRef(new DrawingPrimitive()), pinePrimRef = useRef(new PineDrawingPrimitive());
+  const tradeHighlightPrimRef = useRef(new TradeHighlightPrimitive());
   const draftPointsRef = useRef<DrawingPoint[]>([]), measurePointsRef = useRef<DrawingPoint[]>([]), activePointersRef = useRef<Set<number>>(new Set());
   const pointerInsideRef = useRef(false);
   const draggingRef = useRef<{ id: string; pointerId: number; anchorIndex: number | null; startPoint: DrawingPoint; origPoints: DrawingPoint[] } | null>(null);
@@ -107,7 +109,7 @@ export function ChartContainer({ paneId }: { paneId: string }) {
   const {
     activePaneId, splitMode, syncOptions, timezone, theme, colorScheme, showSessionHighlight, activeTool, magnetMode, stayInDrawingMode,
     allDrawingsLocked, allDrawingsVisible, visibilityLayers, selectedDrawingId, showEventMarkers, eventsBySymbol, replay, mountedScripts,
-    chartSettings, compareSymbols, paperSnapshot, screenshotRequest, chartFocusRangeRequest, heatmapFullscreen, quantFullscreen, removeCompareSymbol, placePaperOrder, closePaperPosition, showToast,
+    chartSettings, compareSymbols, paperSnapshot, screenshotRequest, chartFocusRangeRequest, focusedTrade, heatmapFullscreen, quantFullscreen, removeCompareSymbol, placePaperOrder, closePaperPosition, showToast,
     toggleMountedScriptVisible, unmountScript, setEditingInputsScriptId, importPineFromFile, setActivePane, setActiveTool, setSelectedDrawingId,
     addDrawing, updateDrawing, enterReplayAtIndex, exitReplay, loadOlderPaneBars, toggleIndicator, removeIndicator, setIndicatorModalOpen,
   } = useAppStore(useShallow((s) => ({
@@ -115,7 +117,7 @@ export function ChartContainer({ paneId }: { paneId: string }) {
     showSessionHighlight: s.showSessionHighlight, activeTool: s.activeTool, magnetMode: s.magnetMode, stayInDrawingMode: s.stayInDrawingMode,
     allDrawingsLocked: s.allDrawingsLocked, allDrawingsVisible: s.allDrawingsVisible, visibilityLayers: s.visibilityLayers, selectedDrawingId: s.selectedDrawingId,
     showEventMarkers: s.showEventMarkers, eventsBySymbol: s.eventsBySymbol, replay: s.replay, mountedScripts: s.mountedScripts, chartSettings: s.chartSettings,
-    compareSymbols: s.compareSymbols, paperSnapshot: s.paperSnapshot, screenshotRequest: s.screenshotRequest, chartFocusRangeRequest: s.chartFocusRangeRequest, heatmapFullscreen: s.heatmapFullscreen, quantFullscreen: s.quantFullscreen,
+    compareSymbols: s.compareSymbols, paperSnapshot: s.paperSnapshot, screenshotRequest: s.screenshotRequest, chartFocusRangeRequest: s.chartFocusRangeRequest, focusedTrade: s.focusedTrade, heatmapFullscreen: s.heatmapFullscreen, quantFullscreen: s.quantFullscreen,
     removeCompareSymbol: s.removeCompareSymbol,
     placePaperOrder: s.placePaperOrder, closePaperPosition: s.closePaperPosition, showToast: s.showToast, toggleMountedScriptVisible: s.toggleMountedScriptVisible,
     unmountScript: s.unmountScript, setEditingInputsScriptId: s.setEditingInputsScriptId, importPineFromFile: s.importPineFromFile, setActivePane: s.setActivePane,
@@ -380,7 +382,7 @@ export function ChartContainer({ paneId }: { paneId: string }) {
       paperPriceLinesRef.current = [];
       try { markersPluginRef.current?.detach(); } catch { /* ignore */ }
       markersPluginRef.current = null;
-      try { mainSeriesRef.current.detachPrimitive(sessionPrimRef.current); mainSeriesRef.current.detachPrimitive(stylePrimRef.current); mainSeriesRef.current.detachPrimitive(drawingPrimRef.current); mainSeriesRef.current.detachPrimitive(pinePrimRef.current); chart.removeSeries(mainSeriesRef.current); } catch { /* ignore */ }
+      try { mainSeriesRef.current.detachPrimitive(sessionPrimRef.current); mainSeriesRef.current.detachPrimitive(stylePrimRef.current); mainSeriesRef.current.detachPrimitive(drawingPrimRef.current); mainSeriesRef.current.detachPrimitive(pinePrimRef.current); mainSeriesRef.current.detachPrimitive(tradeHighlightPrimRef.current); chart.removeSeries(mainSeriesRef.current); } catch { /* ignore */ }
       mainSeriesRef.current = null;
     }
 
@@ -432,7 +434,7 @@ export function ChartContainer({ paneId }: { paneId: string }) {
       mainSeries.setData(displayBars.map((b) => { const ov = barColorMap.get(b.ts); return { time: b.ts as Time, open: b.open, high: b.high, low: b.low, close: b.close, ...(ov ? { color: isHollow ? "transparent" : ov, borderColor: ov, wickColor: ov } : {}) }; }));
     }
 
-    mainSeries.attachPrimitive(sessionPrimRef.current); mainSeries.attachPrimitive(stylePrimRef.current); mainSeries.attachPrimitive(drawingPrimRef.current); mainSeries.attachPrimitive(pinePrimRef.current);
+    mainSeries.attachPrimitive(sessionPrimRef.current); mainSeries.attachPrimitive(stylePrimRef.current); mainSeries.attachPrimitive(drawingPrimRef.current); mainSeries.attachPrimitive(pinePrimRef.current); mainSeries.attachPrimitive(tradeHighlightPrimRef.current);
     markersPluginRef.current = createSeriesMarkers(mainSeries, []); mainSeriesRef.current = mainSeries; chartSyncBus.updateSeries(paneId, mainSeries);
     sessionPrimRef.current.setData(bars, showSessionHighlight);
     stylePrimRef.current.setData({ style: chartStyle, bars, pfColumns, upColor, downColor });
@@ -593,6 +595,16 @@ export function ChartContainer({ paneId }: { paneId: string }) {
 
   useEffect(() => { sessionPrimRef.current.setData(bars, showSessionHighlight); stylePrimRef.current.setData({ style: chartStyle, bars, pfColumns, upColor, downColor }); }, [bars, showSessionHighlight, chartStyle, pfColumns, upColor, downColor]);
   useEffect(() => { pinePrimRef.current.setState(bars, isPaneActive && visibilityLayers.scriptsAndPositions ? activeMountedScripts : []); }, [bars, isPaneActive, activeMountedScripts, visibilityLayers.scriptsAndPositions]);
+  useEffect(() => {
+    const activeTrade =
+      isPaneActive &&
+      focusedTrade &&
+      (!focusedTrade.symbol || focusedTrade.symbol === symbol) &&
+      (!focusedTrade.interval || focusedTrade.interval === interval)
+        ? focusedTrade
+        : null;
+    tradeHighlightPrimRef.current.setData(activeTrade, bars);
+  }, [isPaneActive, focusedTrade, symbol, interval, bars]);
   useEffect(() => { syncDrawingPrim(); }, [drawings, bars, selectedDrawingId, allDrawingsVisible, activeTool]);
 
   useEffect(() => {
