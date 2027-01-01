@@ -175,13 +175,13 @@ export function BacktestLabPanel() {
     setSelectedTradeIdx(null);
     clearFocusedTrade();
     setLastBacktestRun(cell.run);
+    if (switchChartTf && cell.interval !== pane.interval) {
+      setChartInterval(cell.interval);
+    }
     if (cell.overlayMarkers) {
       setScriptOverlay({ name: `${cell.scriptName} (${cell.interval})`, visible: true, plots: cell.overlayPlots ?? [], markers: cell.overlayMarkers });
     } else {
       applyRunToChart(cell.run, []);
-    }
-    if (switchChartTf && cell.interval !== pane.interval) {
-      setChartInterval(cell.interval);
     }
     setReportView("detail");
     setMobileSection("report");
@@ -247,10 +247,6 @@ export function BacktestLabPanel() {
       const k = `${sym.trim().toUpperCase()}::${iv}`;
       const hit = barsCache.get(k);
       if (hit) return hit;
-      if (sym.trim().toUpperCase() === pane.symbol.trim().toUpperCase() && iv === pane.interval && pane.bars.length > 0) {
-        barsCache.set(k, pane.bars);
-        return pane.bars;
-      }
       const res = await api.getBars(sym, iv, pane.sessionMode, false, { limit: 1500 });
       barsCache.set(k, res.bars);
       return res.bars;
